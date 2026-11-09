@@ -14,6 +14,7 @@ import (
 )
 
 // JetstreamCommit represents the commit data within a Jetstream event.
+// REFACTOR: replace with commit type from upstream jetstream library
 type JetstreamCommit struct {
 	Rev        string          `json:"rev"`
 	Operation  string          `json:"operation"` // "create", "update", "delete"
@@ -25,6 +26,7 @@ type JetstreamCommit struct {
 
 // JetstreamIdentity represents the identity payload of a Jetstream event.
 // Emitted when a DID's handle or PDS endpoint changes.
+// REFACTOR: replace with commit type from upstream jetstream library
 type JetstreamIdentity struct {
 	DID    string `json:"did"`
 	Handle string `json:"handle,omitempty"`
@@ -34,6 +36,7 @@ type JetstreamIdentity struct {
 
 // JetstreamAccount represents the account payload of a Jetstream event.
 // Status is one of "active", "deleted", "deactivated", "suspended", "takendown".
+// REFACTOR: replace with commit type from upstream jetstream library
 type JetstreamAccount struct {
 	Active bool   `json:"active"`
 	DID    string `json:"did"`
@@ -45,6 +48,7 @@ type JetstreamAccount struct {
 // JetstreamEvent represents an event from Jetstream. Retained as a package-local
 // type so integration tests and ProfileWatcher can pass events through
 // ProcessEvent without depending on the upstream atp/jetstream Event shape.
+// REFACTOR: replace with commit type from upstream jetstream library
 type JetstreamEvent struct {
 	DID      string             `json:"did"`
 	TimeUS   int64              `json:"time_us"`
@@ -63,6 +67,7 @@ type Consumer struct {
 	index     *FeedIndex
 	wantedSet map[string]struct{} // membership lookup over config.WantedCollections
 	upstream  *atpjetstream.Consumer
+	remote    *remoteImporter
 }
 
 // NewConsumer creates a new Jetstream consumer
@@ -107,16 +112,32 @@ func NewConsumer(config *Config, index *FeedIndex) *Consumer {
 
 // Start begins consuming events in a background goroutine
 func (c *Consumer) Start(ctx context.Context) {
+	if c.remote != nil {
+		c.remote.start(ctx)
+		return
+	}
 	c.upstream.Start(ctx)
 }
 
 // Stop gracefully stops the consumer
 func (c *Consumer) Stop() {
+	if c.remote != nil {
+		c.remote.stop.Do(func() {
+			if c.remote.cancel != nil {
+				c.remote.cancel()
+				<-c.remote.done
+			}
+		})
+		return
+	}
 	c.upstream.Stop()
 }
 
 // IsConnected reports whether the consumer is connected to Jetstream.
 func (c *Consumer) IsConnected() bool {
+	if c.remote != nil {
+		return c.remote.connected.Load()
+	}
 	return c.upstream.IsConnected()
 }
 
@@ -322,6 +343,9 @@ func (c *Consumer) processCommit(event JetstreamEvent) error {
 // BackfillDID backfills records for a specific DID using the consumer's
 // configured WantedCollections (which come from app.NSIDs() at startup).
 func (c *Consumer) BackfillDID(ctx context.Context, did string) error {
+	if c.remote != nil {
+		return nil
+	}
 	return c.index.BackfillUser(ctx, did, c.config.WantedCollections)
 }
 

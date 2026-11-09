@@ -75,6 +75,10 @@ func Run(ctx context.Context, app *arabicaapp.App, opts Options) error {
 		return err
 	}
 	envPrefix := strings.ToUpper(app.Name)
+	remoteClient, remoteSource, err := recordIndexFromEnv()
+	if err != nil {
+		return err
+	}
 
 	dataDir, dataDirSource, err := resolveDataDir(envPrefix, app.Name)
 	if err != nil {
@@ -186,7 +190,15 @@ func Run(ctx context.Context, app *arabicaapp.App, opts Options) error {
 	feedService := feed.NewService(feedRegistry)
 	log.Info().Int("registered_users", feedRegistry.Count()).Msg("Feed service initialised")
 
-	firehoseConsumer := firehose.NewConsumer(firehoseConfig, feedIndex)
+	var firehoseConsumer *firehose.Consumer
+	if remoteClient != nil {
+		firehoseConsumer, err = firehose.NewRemoteConsumer(firehoseConfig, feedIndex, remoteClient, remoteSource)
+		if err != nil {
+			return err
+		}
+	} else {
+		firehoseConsumer = firehose.NewConsumer(firehoseConfig, feedIndex)
+	}
 	firehoseConsumer.Start(ctx)
 
 	profileWatcher := firehose.NewProfileWatcher(firehoseConfig, feedIndex)
@@ -233,12 +245,17 @@ func Run(ctx context.Context, app *arabicaapp.App, opts Options) error {
 	}
 
 	// Background backfill of registered + known DIDs
-	go runBackfill(ctx, firehoseConsumer, feedRegistry, opts.KnownDIDsPath)
+	if remoteClient == nil {
+		go runBackfill(ctx, firehoseConsumer, feedRegistry, opts.KnownDIDsPath)
+	}
 
 	// onAuth is called by the CookieAuth middleware when a valid session is found.
 	onAuth := func(did string) {
 		feedRegistry.Register(did)
 		profileWatcher.Watch(did)
+		if remoteClient != nil {
+			return
+		}
 		go func() {
 			if err := firehoseConsumer.BackfillDID(context.Background(), did); err != nil {
 				log.Warn().Err(err).Str("did", did).Msg("Failed to backfill new user")

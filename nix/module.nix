@@ -91,7 +91,7 @@ let
       null;
 in
 {
-  imports = [ ./tab-module.nix ];
+  imports = [ ./tab-module.nix ./record-index-module.nix ./record-index-client.nix ];
 
   options.services.arabica = {
     enable = lib.mkEnableOption "Arabica coffee brew tracking service";

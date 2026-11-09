@@ -135,6 +135,18 @@ needs its own data volume and OAuth origin. See
 
 ### Optional Tab deployment scaffold
 
+When an instance is configured with a remote record-index source
+(`ARABICA_RECORD_INDEX_URL`), the shared index replaces its record Jetstream
+consumer and startup PDS backfill: the instance bootstraps from a snapshot,
+follows changes with a durable cursor, and keeps the profile watcher on the
+local Jetstream path. The instance's database stays the only owner of its
+operational state, and PDS authority and dirty-collection guards are unchanged.
+Historical and snapshot records never generate notifications, and a local
+write-through entry is never overwritten by a stale remote revision. See
+[ADR-008](../adr/ADR-008-shared-record-index.md),
+[the record index API](../api/record-index.md), and
+[Nix installation](../nix-install.md#optional-tab-sidecar-scaffold).
+
 The NixOS module can additionally run `arabica-tab.service`, disabled by default,
 with separate private SQLite state and a password-protected loopback API. This
 is deployment scaffolding only: Arabica has no Tab event consumer and continues

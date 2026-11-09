@@ -23,3 +23,4 @@ Use [`TEMPLATE.md`](TEMPLATE.md) for new records.
 | [ADR-005](ADR-005-separate-entity-descriptors-from-record-behavior.md) | Separate Entity Descriptors from Record Behavior | Accepted | 2026-07-16 |
 | [ADR-006](ADR-006-embedded-spa-with-explicit-route-cutover.md) | Embed the SPA with Explicit Route Cutover | Accepted | 2026-07-16 |
 | [ADR-007](ADR-007-single-app-backend-composition.md) | Single-App Backend Composition | Accepted | 2026-11-05 |
+| [ADR-008](ADR-008-shared-record-index.md) | Shared Record Index for Multi-Instance Backfill | Accepted | 2026-11-09 |

@@ -18,7 +18,8 @@ import (
 // firehose ingestion path and the ATProto witness-cache interface. Keeping the
 // SQL here stops FeedIndex from exposing table mechanics as its implementation.
 type witnessRecordStorage struct {
-	db *sql.DB
+	db     *sql.DB
+	remote bool
 }
 
 func newWitnessRecordStorage(db *sql.DB) *witnessRecordStorage {
@@ -138,6 +139,9 @@ ON CONFLICT(uri) DO UPDATE SET
 }
 
 func (s *witnessRecordStorage) update(ctx context.Context, did, collection, rkey string, record json.RawMessage) error {
+	if s.remote {
+		return s.remoteWitnessMutation(ctx, did, collection, rkey, record, false)
+	}
 	uri := atp.BuildATURI(did, collection, rkey)
 	ctx, span := tracing.SqliteSpan(ctx, "update", "records")
 	span.SetAttributes(
@@ -162,7 +166,7 @@ func (s *witnessRecordStorage) upsertBatch(ctx context.Context, records []atprot
 		return nil
 	}
 
-	const upsertSQL = `INSERT INTO records (uri, did, collection, rkey, record, cid, indexed_at, created_at)
+	upsertSQL := `INSERT INTO records (uri, did, collection, rkey, record, cid, indexed_at, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(uri) DO UPDATE SET
 	record = excluded.record,
@@ -170,6 +174,9 @@ ON CONFLICT(uri) DO UPDATE SET
 	indexed_at = excluded.indexed_at,
 	created_at = excluded.created_at`
 
+	if s.remote {
+		upsertSQL += ` WHERE NOT EXISTS(SELECT 1 FROM remote_fences WHERE uri=excluded.uri)`
+	}
 	ctx, span := tracing.SqliteSpan(ctx, "upsert_batch", "records")
 	span.SetAttributes(
 		attribute.Int("batch.size", len(records)),
@@ -184,6 +191,11 @@ ON CONFLICT(uri) DO UPDATE SET
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	if s.remote {
+		if _, err := tx.ExecContext(ctx, `UPDATE remote_mode SET importing=1 WHERE id=1`); err != nil {
+			return err
+		}
+	}
 	stmt, err := tx.Prepare(upsertSQL)
 	if err != nil {
 		tracing.EndWithError(span, err)
@@ -223,6 +235,11 @@ ON CONFLICT(uri) DO UPDATE SET
 		}
 	}
 
+	if s.remote {
+		if _, err := tx.ExecContext(ctx, `UPDATE remote_mode SET importing=0 WHERE id=1`); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		tracing.EndWithError(span, err)
 		return fmt.Errorf("failed to commit transaction: %w", err)
@@ -232,6 +249,9 @@ ON CONFLICT(uri) DO UPDATE SET
 }
 
 func (s *witnessRecordStorage) delete(ctx context.Context, did, collection, rkey string) error {
+	if s.remote {
+		return s.remoteWitnessMutation(ctx, did, collection, rkey, nil, true)
+	}
 	uri := atp.BuildATURI(did, collection, rkey)
 	_, err := s.db.ExecContext(ctx, `DELETE FROM records WHERE uri = ?`, uri)
 	return err

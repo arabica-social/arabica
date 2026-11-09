@@ -31,12 +31,19 @@
           arabica = pkgs.callPackage ./nix/default.nix { appName = "arabica"; };
           default = arabica;
           tab = pkgs.callPackage ./nix/tab-package.nix { };
+          arabica-index = pkgs.callPackage ./nix/record-index-package.nix { };
           container = pkgs.callPackage ./nix/container.nix { inherit arabica; };
         }
       );
       checks = forAllSystems (
         pkgs: system: {
           tab-module = import ./nix/tab-module-test.nix { inherit pkgs; };
+          record-index-module = import ./nix/record-index-module-test.nix { inherit pkgs; };
+          arabica-index = self.packages.${system}.arabica-index;
+          record-index-smoke = import ./nix/record-index-smoke-test.nix {
+            inherit pkgs;
+            inherit (self.packages.${system}) arabica-index;
+          };
           tab-smoke = import ./nix/tab-smoke-test.nix {
             inherit pkgs;
             tab = self.packages.${system}.tab;
@@ -58,6 +65,8 @@
       );
       nixosModules = {
         arabica = import ./nix/module.nix;
+        arabica-tab = import ./nix/tab-service.nix;
+        arabica-record-index = import ./nix/record-index-module.nix;
         default = self.nixosModules.arabica;
       };
     };

@@ -1,6 +1,9 @@
 # Optional Tab ingestion
 
-Status: deployment scaffold only. No application ingestion cutover has occurred.
+Status: shared record index implemented; direct Tab-to-Arabica ingestion is
+not planned. Arabica instances consume a shared `arabica-index` service, which
+is the sole Tab consumer. See [ADR-008](../adr/ADR-008-shared-record-index.md)
+and [the record index API](../api/record-index.md).
 
 ## Available
 

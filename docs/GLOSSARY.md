@@ -190,6 +190,15 @@ likes and comments.
 
 ## Architecture
 
+**Shared record index** — The optional `arabica-index` service that retains
+Arabica records acquired through Tab and serves authenticated snapshot and
+change pages to multiple Arabica instances. Its database holds rebuildable
+record state only. See [ADR-008](adr/ADR-008-shared-record-index.md).
+
+**Record index source** — An Arabica instance's ingestion mode in which records
+come from a shared record index instead of a local Jetstream consumer. Profile
+watching and identity reconciliation remain local.
+
 **App** — Runtime configuration for Arabica, including its name, NSID base,
 entity descriptors, routes and branding.
 The current source is `internal/arabica/app/config.go`.

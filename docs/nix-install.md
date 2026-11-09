@@ -140,14 +140,13 @@ systemd `Environment`; admins are exempt automatically. Restart the service afte
 configure sops-nix `restartUnits = [ "arabica.service" ];` on secrets/templates
 if you want rotations to restart it automatically.
 
-## Optional Tab sidecar (scaffold)
+## Optional Tab acquisition service
 
 The module can run Bailey Townsend's [Tab](https://tangled.org/pds.dad/tab)
-independently of Arabica. It is **disabled by default**. This currently deploys
-Tab only: **Arabica does not consume its events yet**, and enabling it does not
-replace Jetstream or populate Arabica's feed/witness/Explore indexes. Do not
-turn it on expecting application backfill to work. The remaining integration
-is tracked in [the Tab ingestion plan](plans/tab-ingestion.md).
+independently of Arabica. It is **disabled by default**. Enabling Tab alone
+does not replace Arabica's Jetstream source or populate its indexes. To consume
+it, configure the shared record index and explicitly select that index in each
+Arabica instance (below). Tab remains the unchanged upstream acquisition worker.
 
 ```nix
 services.arabica.tab = {
@@ -161,8 +160,16 @@ services.arabica.tab = {
 };
 ```
 
-This requires `services.arabica.enable = true`. The sidecar has:
+The legacy `services.arabica.tab.enable` switch requires
+`services.arabica.enable = true`. For an independent Tab deployment, use
+`services.arabica-tab.enable` instead. All other `services.arabica.tab.*` options
+are backward-compatible aliases of `services.arabica-tab.*`; there is only one
+unit, bind address, and state directory, even if both switches are enabled.
+The service has:
 
+- Collection discovery and delivery filters injected automatically from the
+  app's record collections. Manual runs can print the same Tab environment with
+  `arabica-index tab-env`.
 - A pinned package, also available as `packages.<system>.tab` (`nix build .#tab`).
 - A separate `arabica-tab.service`, dynamic system user, and private persistent
   state in `/var/lib/arabica-tab`. Its SQLite database is **not** Arabica's database.
@@ -182,7 +189,7 @@ Tab is a delivery queue, not a queryable record archive. Without an acknowledgin
 consumer, delivery makes no progress and pending state can grow on disk. Its
 outbox capacity setting is not a hard disk quota. Monitor the state directory,
 resource usage, and `/stats/outbox-buffer`; keep the service disabled until a
-consumer is ready. Discovery depends on Lightrail's coverage and polling; it is
+consumer is ready (the shared record index provides that consumer). Discovery depends on Lightrail's coverage and polling; it is
 not a promise to find every record immediately. In this pinned build, Jetstream
 live auto-discovery does not use the multi-collection Lightrail signals, so new
 repositories depend on crawler discovery (successful collection crawls repeat
@@ -220,7 +227,9 @@ in already tracked repositories. After restart, use Tab's `POST /resync-all`
 (or `POST /resync/<did>` selectively); this can be expensive and does not replace
 historical records that no longer exist on a PDS. Collections from another app
 can be added, but independent app consumers must not share Tab's work queue:
-events are distributed between consumers, not broadcast to all of them.
+events are distributed between consumers, not broadcast to all of them. Run
+one record-index consumer for that queue and connect independent Arabica
+instances to its snapshot/replay API instead.
 
 Tab state survives restarts and disabling the unit. Back up its SQLite state
 consistently (stop the service before copying the directory), separately from
@@ -239,6 +248,133 @@ It does not exercise real network backfill or boot a NixOS VM.
 
 Pin updates and Nix source/vendor hashes live in `nix/tab-package.nix`; verify
 its package build and tests before changing the deployed revision.
+
+## Shared Arabica record index
+
+`packages.<system>.arabica-index` builds `/bin/arabica-index` without building
+or installing the SPA. The standalone module is exported as
+`nixosModules.arabica-record-index`; the default Arabica module imports it too.
+It does **not** require enabling the app or configuring OAuth.
+
+The index consumes Tab, stores a rebuildable SQLite record projection, and
+serves authenticated snapshots and bounded replay. Each Arabica instance
+imports independently and keeps its own application data, moderation, settings,
+and progress. The PDS remains authoritative; this is not a shared application
+database. Enabling either service does not silently change an existing app's
+source: unset `services.arabica.recordIndex.url` retains Jetstream.
+
+### Standalone index with managed local Tab
+
+```nix
+services.arabica-record-index = {
+  enable = true;
+  manageTab = true;
+  passwordFile = "/run/secrets/arabica-index-reader-password";
+  # listen = "127.0.0.1:2481";
+  # retentionEvents = 100000;
+};
+services.arabica-tab.adminPasswordFile = "/run/secrets/arabica-tab-password";
+```
+
+`manageTab` enables the same reusable `arabica-tab.service`, uses its configured
+port, and loads its admin password as a separate credential. Customize Tab
+through `services.arabica-tab.*` above. Never start another Tab against the
+same SQLite database or bind address. The record-index reader password and
+Tab admin password must be different secrets in different files.
+
+The index runs as a dynamic user with private state (`0700`, umask `0077`) in
+`/var/lib/arabica-record-index`, separate from Tab and the app. Its DB is
+`index.db`. Replay retains `retentionEvents` events (1–10000000), not a disk-size
+quota; current records persist independently. Monitor disk usage. Its default
+HTTP bind is loopback `127.0.0.1:2481`; no firewall ports are opened.
+
+### Existing or remote Tab
+
+Instead of managing local acquisition:
+
+```nix
+services.arabica-record-index = {
+  enable = true;
+  passwordFile = "/run/secrets/arabica-index-reader-password";
+  tabUrl = "wss://tab.internal.example/channel";
+  tabPasswordFile = "/run/secrets/arabica-tab-password";
+};
+```
+
+Use `wss://` for remote Tab. Keep its administrative API behind a private
+network/authenticated TLS proxy; do not expose it as a public acquisition
+endpoint. No local Tab is enabled by this example.
+
+### Connect each Arabica instance
+
+For an already configured app on the index host, explicitly opt in:
+
+```nix
+services.arabica.recordIndex.useLocal = true;
+```
+
+This requires the local index service to be enabled with a loopback
+`host:port` listener. It derives the URL and loads the reader secret for the
+app; do not also set explicit `url` or `passwordFile`.
+
+For each independent remote Arabica deployment:
+
+```nix
+services.arabica.recordIndex = {
+  url = "https://index.example.com";
+  passwordFile = "/run/secrets/arabica-index-reader-password";
+};
+```
+
+The app module rejects non-loopback plain HTTP URLs. Host the index behind a
+TLS reverse proxy; the index binary itself serves HTTP. For example, with the
+index's default loopback bind:
+
+```nix
+services.nginx = {
+  enable = true;
+  virtualHosts."index.example.com" = {
+    enableACME = true;
+    forceSSL = true;
+    locations."/".proxyPass = "http://127.0.0.1:2481";
+  };
+};
+# Configure ACME terms/email and explicitly open only your proxy's ports.
+```
+
+Keep Basic Authorization headers intact and disable proxy caching of index
+responses. Use HTTPS even though readers only have read access: their
+credentials must not cross the network in plaintext. All readers currently
+share one reader credential; they do not receive the Tab admin password.
+
+### Secrets and operations
+
+Every password option is a runtime absolute **string** path, not a Nix path
+literal. Do not use `builtins.readFile`, literal passwords, or secrets in URLs.
+`LoadCredential` gives the dynamic users access to root-readable files without
+copying their contents to the Nix store. The index service loads
+`reader-password` and `tab-password`; the app loads `record-index-password`.
+Empty/missing credential content fails at runtime; missing required options
+fail NixOS assertions. Configure secret-manager restart units for rotation:
+restart the index and all readers for a reader-password change; restart Tab
+and the index for a Tab-password change.
+
+```bash
+systemctl status arabica-record-index arabica-tab
+journalctl -u arabica-record-index -f
+# Prompts for the reader password; Tab instead uses username admin.
+curl --fail --user arabica http://127.0.0.1:2481/health
+nix build .#arabica-index
+nix build .#checks.x86_64-linux.record-index-module .#checks.x86_64-linux.tab-module
+```
+
+The module checks evaluate standalone operation without app/OAuth, disabled
+defaults, explicit local/remote selection, runtime credentials, private state,
+firewall defaults, and missing-secret/TLS assertions. They do not boot a NixOS
+VM. The index package runs its focused Go tests during its build. Back up
+SQLite consistently (stop the index before copying its state directory).
+Disabling the service preserves state. Never reset an app's operational
+SQLite databases when replacing this rebuildable projection.
 
 ## Build/Run Manually (flake)
 
