@@ -30,7 +30,17 @@
         pkgs: system: rec {
           arabica = pkgs.callPackage ./nix/default.nix { appName = "arabica"; };
           default = arabica;
+          tab = pkgs.callPackage ./nix/tab-package.nix { };
           container = pkgs.callPackage ./nix/container.nix { inherit arabica; };
+        }
+      );
+      checks = forAllSystems (
+        pkgs: system: {
+          tab-module = import ./nix/tab-module-test.nix { inherit pkgs; };
+          tab-smoke = import ./nix/tab-smoke-test.nix {
+            inherit pkgs;
+            tab = self.packages.${system}.tab;
+          };
         }
       );
       apps = forAllSystems (

@@ -133,6 +133,15 @@ HTTP serving or make the runtime multi-replica. Each independent deployment
 needs its own data volume and OAuth origin. See
 [container operations](../containers.md).
 
+### Optional Tab deployment scaffold
+
+The NixOS module can additionally run `arabica-tab.service`, disabled by default,
+with separate private SQLite state and a password-protected loopback API. This
+is deployment scaffolding only: Arabica has no Tab event consumer and continues
+using the Jetstream/PDS-backfill paths above. The HTTP service does not depend
+on the sidecar. See [Nix installation](../nix-install.md#optional-tab-sidecar-scaffold)
+and [remaining integration work](../plans/tab-ingestion.md).
+
 ## Current Constraints
 
 - Never make a local projection the only copy of a user record.

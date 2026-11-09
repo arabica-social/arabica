@@ -91,6 +91,8 @@ let
       null;
 in
 {
+  imports = [ ./tab-module.nix ];
+
   options.services.arabica = {
     enable = lib.mkEnableOption "Arabica coffee brew tracking service";
 

@@ -140,6 +140,106 @@ systemd `Environment`; admins are exempt automatically. Restart the service afte
 configure sops-nix `restartUnits = [ "arabica.service" ];` on secrets/templates
 if you want rotations to restart it automatically.
 
+## Optional Tab sidecar (scaffold)
+
+The module can run Bailey Townsend's [Tab](https://tangled.org/pds.dad/tab)
+independently of Arabica. It is **disabled by default**. This currently deploys
+Tab only: **Arabica does not consume its events yet**, and enabling it does not
+replace Jetstream or populate Arabica's feed/witness/Explore indexes. Do not
+turn it on expecting application backfill to work. The remaining integration
+is tracked in [the Tab ingestion plan](plans/tab-ingestion.md).
+
+```nix
+services.arabica.tab = {
+  enable = true;
+  adminPasswordFile = "/run/secrets/arabica-tab-password";
+  # Defaults cover all eight current social.arabica.alpha record collections.
+  # collections = [ "social.arabica.alpha.brew" "social.arabica.alpha.bean" ];
+  # port = 2480;
+  # resyncParallelism = 2;
+  # environmentFiles = [ "/run/secrets/arabica-tab.env" ];
+};
+```
+
+This requires `services.arabica.enable = true`. The sidecar has:
+
+- A pinned package, also available as `packages.<system>.tab` (`nix build .#tab`).
+- A separate `arabica-tab.service`, dynamic system user, and private persistent
+  state in `/var/lib/arabica-tab`. Its SQLite database is **not** Arabica's database.
+- A password-protected API bound to `127.0.0.1:2480`; no firewall opening or
+  reverse proxy. The password is loaded through systemd credentials, not the Nix
+  store, and an empty credential refuses startup.
+- Automatic restart even after exit status zero: the pinned upstream sometimes
+  reports fatal startup failures without a failing exit code.
+- Compressed, collection-filtered Jetstream input and multi-collection discovery
+  via Lightrail. Both endpoint URLs are configurable with `jetstreamUrl` and
+  `lightRailUrl`. Collection discovery accepts exact NSIDs, not wildcards.
+- Acknowledgments and replay enabled, full-network mode disabled, and two
+  concurrent backfill workers. Live Jetstream events are not cryptographically
+  verified; this is not equivalent to verified relay synchronization.
+
+Tab is a delivery queue, not a queryable record archive. Without an acknowledging
+consumer, delivery makes no progress and pending state can grow on disk. Its
+outbox capacity setting is not a hard disk quota. Monitor the state directory,
+resource usage, and `/stats/outbox-buffer`; keep the service disabled until a
+consumer is ready. Discovery depends on Lightrail's coverage and polling; it is
+not a promise to find every record immediately. In this pinned build, Jetstream
+live auto-discovery does not use the multi-collection Lightrail signals, so new
+repositories depend on crawler discovery (successful collection crawls repeat
+after 24 hours).
+
+```bash
+systemctl status arabica-tab
+journalctl -u arabica-tab -f
+# Prompts for the password; avoids putting it in shell history or process args.
+curl --fail --user admin http://127.0.0.1:2480/health
+curl --fail --user admin http://127.0.0.1:2480/stats/outbox-buffer
+```
+
+The localhost API includes administrative operations and the event consumer
+endpoint. Local processes and potentially browser origins are a trust boundary:
+upstream accepts arbitrary WebSocket Origins, so loopback binding alone is not
+an authentication mechanism. `tab.adminPasswordFile` is required. It must be a
+runtime string path to a root-readable file containing only the password (for
+example a sops-nix secret):
+
+```nix
+sops.secrets.arabica-tab-password.restartUnits = [ "arabica-tab.service" ];
+services.arabica.tab.adminPasswordFile = config.sops.secrets.arabica-tab-password.path;
+```
+
+systemd loads the secret for the dynamic user; the source file does not need to
+be world-readable. Restart `arabica-tab.service` when it changes. Clients use
+HTTP Basic authentication with username `admin`. Do not put passwords in Nix
+values or URL strings, and do not expose Tab publicly. Additional environment
+files can override `TAB_*` settings except the credential-managed password:
+preserve filtering, replay, and acknowledgments.
+
+Changing `collections` does not automatically backfill newly included records
+in already tracked repositories. After restart, use Tab's `POST /resync-all`
+(or `POST /resync/<did>` selectively); this can be expensive and does not replace
+historical records that no longer exist on a PDS. Collections from another app
+can be added, but independent app consumers must not share Tab's work queue:
+events are distributed between consumers, not broadcast to all of them.
+
+Tab state survives restarts and disabling the unit. Back up its SQLite state
+consistently (stop the service before copying the directory), separately from
+Arabica's authoritative operational state. Do not delete Arabica's databases
+when resetting or replacing Tab.
+
+Run the module/credential and real-binary smoke checks with:
+
+```bash
+nix build .#checks.x86_64-linux.tab-module .#checks.x86_64-linux.tab-smoke
+```
+
+The smoke check uses an offline outbox-only instance, verifies unauthenticated
+HTTP/WebSocket rejection and authenticated access, and checks SQLite integrity.
+It does not exercise real network backfill or boot a NixOS VM.
+
+Pin updates and Nix source/vendor hashes live in `nix/tab-package.nix`; verify
+its package build and tests before changing the deployed revision.
+
 ## Build/Run Manually (flake)
 
 ```bash
