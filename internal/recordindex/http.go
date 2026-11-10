@@ -42,6 +42,10 @@ func (s *Store) Handler(password string) http.Handler {
 		switch r.URL.Path {
 		case "/health":
 			result = map[string]string{"status": "ok"}
+		case "/v1/stats":
+			var stats Stats
+			stats, err = s.Stats(r.Context())
+			result = stats
 		case "/v1/snapshot":
 			result, err = s.Snapshot(r.Context(), r.URL.Query().Get("next"), limit)
 		case "/v1/changes":

@@ -203,6 +203,11 @@ curl --fail --user admin http://127.0.0.1:2480/health
 curl --fail --user admin http://127.0.0.1:2480/stats/outbox-buffer
 ```
 
+For container development against this stack,
+[deploy/compose.sync-dev.yaml](../deploy/compose.sync-dev.yaml) runs the
+application container on the host network pointed at the local index; see the
+overlay header for usage and the host-networking caveat.
+
 The localhost API includes administrative operations and the event consumer
 endpoint. Local processes and potentially browser origins are a trust boundary:
 upstream accepts arbitrary WebSocket Origins, so loopback binding alone is not

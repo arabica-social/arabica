@@ -1,0 +1,17 @@
+# Overlay for local development against the `just sync-dev` Tab + record index
+# stack. Start the stack first, then:
+#
+#   docker compose -f deploy/compose.yaml -f deploy/compose.sync-dev.yaml up --detach
+#
+# Host networking lets the container reach the loopback-bound index directly;
+# the record-index client only accepts plain HTTP on loopback. On hosts without
+# host networking (for example Docker Desktop on macOS), serve the index over
+# HTTPS behind a proxy instead and set ARABICA_RECORD_INDEX_URL accordingly.
+services:
+  arabica:
+    network_mode: host
+    environment:
+      ARABICA_RECORD_INDEX_URL: http://127.0.0.1:2481
+      ARABICA_RECORD_INDEX_PASSWORD_FILE: /run/secrets/arabica-record-index-password
+    volumes:
+      - ../tmp/sync-dev/reader.secret:/run/secrets/arabica-record-index-password:ro

@@ -334,6 +334,24 @@ func (idx *FeedIndex) SetCursor(ctx context.Context, cursor int64) error {
 	return err
 }
 
+// GetSeqCursor returns the last archived sequence position, or 0 when no
+// archive sweep has recorded one. Sequence numbers belong to the primary
+// Jetstream host's namespace; only archive sweeps on that host may advance it.
+func (idx *FeedIndex) GetSeqCursor(ctx context.Context) (int64, error) {
+	var seq int64
+	err := idx.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'seq_cursor'`).Scan(&seq)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	return seq, err
+}
+
+// SetSeqCursor stores the archived sequence position
+func (idx *FeedIndex) SetSeqCursor(ctx context.Context, seq int64) error {
+	_, err := idx.db.ExecContext(ctx, `INSERT OR REPLACE INTO meta (key, value) VALUES ('seq_cursor', ?)`, seq)
+	return err
+}
+
 // UpsertRecord adds or updates a record in the index.
 // The context is used for OTel tracing; pass context.Background() for background operations.
 func (idx *FeedIndex) UpsertRecord(ctx context.Context, did, collection, rkey, cid string, record json.RawMessage, eventTime int64) error {

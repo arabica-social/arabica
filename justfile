@@ -96,7 +96,11 @@ herdr-spa-dev-stop:
 # State and generated passwords live under tmp/sync-dev/. Offline by default;
 # SYNC_DEV_LIVE=1 connects to public Jetstream/Lightrail. Ctrl-C stops both.
 sync-dev:
-    @./scripts/run-sync-dev.sh
+    @exec ./scripts/run-sync-dev.sh
+
+# Print acquisition and index status for a running sync-dev stack.
+sync-status:
+    @./scripts/sync-status.sh
 
 container-build image='arabica:local' engine='docker':
     @"{{ engine }}" build --file deploy/Dockerfile --tag "{{ image }}" .

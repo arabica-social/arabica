@@ -28,6 +28,12 @@ type Config struct {
 	// WantedCollections filters events to specific collection NSIDs
 	WantedCollections []string
 
+	// APIKey authenticates Jetstream archive reads (planSnapshot, getSegment,
+	// getBlock). When set, startup replays the sealed archive from the last
+	// archived position before the live tail starts. The live websocket is
+	// public and never sends the key.
+	APIKey string
+
 	// IndexPath is the path to the SQLite feed index database
 	IndexPath string
 

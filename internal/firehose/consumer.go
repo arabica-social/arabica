@@ -87,6 +87,8 @@ type Consumer struct {
 	stopOnce  sync.Once
 	connected atomic.Bool
 	cursor    atomic.Int64
+	seqCursor atomic.Int64
+	replaying atomic.Bool
 
 	remote *remoteImporter
 }
@@ -118,6 +120,12 @@ func NewConsumer(config *Config, index *FeedIndex) (*Consumer, error) {
 	if cursor > 0 {
 		c.cursor.Store(cursor)
 		log.Info().Int64("cursor", cursor).Msg("firehose: loaded cursor from index")
+	}
+	if seq, err := index.GetSeqCursor(context.Background()); err != nil {
+		return nil, fmt.Errorf("read stored archive position: %w", err)
+	} else if seq > 0 {
+		c.seqCursor.Store(seq)
+		log.Info().Int64("seq", seq).Msg("firehose: loaded archive position from index")
 	}
 
 	client, err := c.buildClient()
@@ -258,6 +266,9 @@ func toPipelineEvent(evt *js.Event) (JetstreamEvent, error) {
 // iteration, so this loop resubscribes from the last persisted cursor with
 // backoff.
 func (c *Consumer) supervise(ctx context.Context) {
+	if c.config.APIKey != "" {
+		c.replayArchive(ctx)
+	}
 	backoff := time.Second
 	const maxBackoff = 30 * time.Second
 	for ctx.Err() == nil {
@@ -273,6 +284,83 @@ func (c *Consumer) supervise(ctx context.Context) {
 		}
 		backoff = min(backoff*2, maxBackoff)
 	}
+}
+
+// replayArchive sweeps the sealed archive once at startup, resuming from the
+// last archived position (a full sweep when none is stored yet). The sweep is
+// seq-addressed on the primary host's namespace, so the archived position is
+// advanced here and never from the live tail, whose sequence numbers may come
+// from a failover host. Replayed events fold idempotently and never create
+// notifications. The active, unsealed segment is deliberately not covered:
+// the live tail that follows replays it from the persisted time cursor. A
+// fatal archive failure, such as a rejected API key, logs and falls back to
+// that live tail.
+func (c *Consumer) replayArchive(ctx context.Context) {
+	from := c.seqCursor.Load()
+	client, err := js.Subscribe(c.hosts[0], []js.Option{
+		js.WithCollections(c.config.WantedCollections),
+		js.WithAPIKey(c.config.APIKey),
+		js.WithAfterSeq(uint64(from)),
+		js.WithSnapshotOnly(),
+		js.WithLogger(c.clientLogger),
+	}...)
+	if err != nil {
+		log.Error().Err(err).Msg("firehose: archive replay rejected its options; continuing with live tail")
+		return
+	}
+	defer client.Close()
+
+	c.replaying.Store(true)
+	defer c.replaying.Store(false)
+
+	log.Info().Int64("from_seq", from).Msg("firehose: replaying sealed archive")
+	started := time.Now()
+	events := 0
+	for batch, err := range client.Events(ctx) {
+		if err != nil {
+			metrics.FirehoseErrorsTotal.Inc()
+			if errors.Is(err, js.ErrFatal) {
+				log.Error().Err(err).Msg("firehose: archive replay failed; continuing with live tail")
+				return
+			}
+			log.Warn().Err(err).Msg("firehose: archive replay error")
+			continue
+		}
+		lastSeq, lastWitnessed := int64(0), int64(0)
+		for i := range batch.Events() {
+			ev := &batch.Events()[i]
+			events++
+			if int64(ev.Seq) > lastSeq {
+				lastSeq = int64(ev.Seq)
+			}
+			if ev.WitnessedAtUS > lastWitnessed {
+				lastWitnessed = ev.WitnessedAtUS
+			}
+			if err := c.handleEvent(ctx, ev); err != nil {
+				metrics.FirehoseErrorsTotal.Inc()
+				log.Warn().Err(err).Msg("firehose: event processing error")
+			}
+		}
+		if lastSeq > c.seqCursor.Load() {
+			c.seqCursor.Store(lastSeq)
+			if err := c.index.SetSeqCursor(context.Background(), lastSeq); err != nil {
+				log.Warn().Err(err).Msg("firehose: failed to persist archive position")
+			}
+		}
+		if lastWitnessed >= timeCursorFloor && lastWitnessed > c.cursor.Load() {
+			c.persistCursor(ctx, lastWitnessed)
+		}
+	}
+
+	if ctx.Err() != nil {
+		log.Warn().Int("events", events).Msg("firehose: archive replay interrupted by shutdown")
+		return
+	}
+	log.Info().
+		Int("events", events).
+		Int64("last_seq", c.seqCursor.Load()).
+		Dur("elapsed", time.Since(started).Round(time.Millisecond)).
+		Msg("firehose: archive replay complete")
 }
 
 // stream runs one client's Events iteration to completion, returning only on
@@ -402,8 +490,11 @@ func (c *Consumer) processCommit(event JetstreamEvent) error {
 						if err := c.index.UpsertLike(context.Background(), event.DID, commit.RKey, subjectURI); err != nil {
 							log.Warn().Err(err).Str("did", event.DID).Str("subject", subjectURI).Msg("failed to index like")
 						}
-						// Create notification for the like
-						c.index.CreateLikeNotification(event.DID, subjectURI)
+						// Replayed history never notifies, matching PDS
+						// backfill behavior.
+						if !c.replaying.Load() {
+							c.index.CreateLikeNotification(event.DID, subjectURI)
+						}
 					}
 				}
 			}
@@ -435,8 +526,11 @@ func (c *Consumer) processCommit(event JetstreamEvent) error {
 						if err := c.index.UpsertComment(context.Background(), event.DID, commit.RKey, subjectURI, parentURI, commit.CID, text, createdAt); err != nil {
 							log.Warn().Err(err).Str("did", event.DID).Str("subject", subjectURI).Msg("failed to index comment")
 						}
-						// Create notification for the comment
-						c.index.CreateCommentNotification(event.DID, subjectURI, parentURI)
+						// Replayed history never notifies, matching PDS
+						// backfill behavior.
+						if !c.replaying.Load() {
+							c.index.CreateCommentNotification(event.DID, subjectURI, parentURI)
+						}
 					}
 				}
 			}

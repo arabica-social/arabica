@@ -31,6 +31,26 @@ Returns `{"status":"ok"}`. Requires authentication. Reports that the HTTP
 server and database respond; it does not report that upstream backfill has
 completed.
 
+### `GET /v1/stats`
+
+Returns an index contents summary:
+
+```json
+{
+  "records": 1234,
+  "tombstones": 5,
+  "changes_retained": 12000,
+  "oldest_retained": 400,
+  "head": 12400,
+  "floor": 400,
+  "collections": {"social.arabica.alpha.brew": 900}
+}
+```
+
+`head - floor` is the retained change window; a cursor below `floor` receives
+410. `records` counts current non-deleted records; `tombstones` are delete
+markers that keep the revision guard working for stale events.
+
 ### `GET /v1/snapshot?next=&limit=`
 
 Returns a consistent page of current records as of a fixed position, excluding

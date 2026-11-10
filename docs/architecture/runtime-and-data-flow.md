@@ -112,6 +112,17 @@ backfill remains the repair path for a missed range. The profile watcher
 connection still speaks Jetstream v1 (`/subscribe`), whose runtime
 `options_update` frames it depends on for its DID-filter changes.
 
+When `ARABICA_JETSTREAM_API_KEY` (or `..._API_KEY_FILE`) is configured, startup
+first sweeps the sealed archive from the last archived sequence position — a
+full sweep on a fresh index — using the authenticated `planSnapshot`/segment
+downloads, then starts the live tail. Sequence positions are meaningful only on
+the primary host's namespace, so the archived position advances only during
+sweeps, never from the failover-capable live tail. Replayed history folds
+idempotently and never creates notifications, matching PDS backfill; the
+active, unsealed segment is covered by the live tail's time-cursor resume. An
+archive failure such as a rejected key logs and falls back to the public live
+tail, which is never sent the key.
+
 ### Identity Reconciliation
 
 Jetstream identity events are untrusted refresh hints for known or registered

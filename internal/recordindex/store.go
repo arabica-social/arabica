@@ -246,6 +246,54 @@ func (s *Store) decode(token, kind string) (pageCursor, error) {
 	return c, nil
 }
 
+type Stats struct {
+	Records         int64            `json:"records"`
+	Tombstones      int64            `json:"tombstones"`
+	ChangesRetained int64            `json:"changes_retained"`
+	OldestRetained  int64            `json:"oldest_retained"`
+	Head            int64            `json:"head"`
+	Floor           int64            `json:"floor"`
+	Collections     map[string]int64 `json:"collections"`
+}
+
+// Stats reports current record counts and the retained change window.
+func (s *Store) Stats(ctx context.Context) (Stats, error) {
+	stats := Stats{Collections: map[string]int64{}}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return stats, err
+	}
+	defer tx.Rollback()
+	if err = tx.QueryRowContext(ctx, "SELECT head,floor FROM metadata WHERE id=1").Scan(&stats.Head, &stats.Floor); err != nil {
+		return stats, err
+	}
+	if err = tx.QueryRowContext(ctx, "SELECT COUNT(*),COALESCE(MIN(position),0) FROM changes").Scan(
+		&stats.ChangesRetained, &stats.OldestRetained); err != nil {
+		return stats, err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT uri,deleted FROM versions WHERE until_position=9223372036854775807")
+	if err != nil {
+		return stats, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var uri string
+		var deleted bool
+		if err = rows.Scan(&uri, &deleted); err != nil {
+			return stats, err
+		}
+		if deleted {
+			stats.Tombstones++
+			continue
+		}
+		stats.Records++
+		if parts := strings.SplitN(strings.TrimPrefix(uri, "at://"), "/", 3); len(parts) == 3 {
+			stats.Collections[parts[1]]++
+		}
+	}
+	return stats, rows.Err()
+}
+
 func bounds(ctx context.Context, tx *sql.Tx, c pageCursor) error {
 	var head, floor int64
 	if err := tx.QueryRowContext(ctx, "SELECT head,floor FROM metadata WHERE id=1").Scan(&head, &floor); err != nil {

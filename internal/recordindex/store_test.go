@@ -184,6 +184,35 @@ func TestInvalidApplyAndTransactionRollback(t *testing.T) {
 	apply(t, s, testRecord("a", 1))
 }
 
+func TestStatsCountsCurrentStateAndWindow(t *testing.T) {
+	s := testStore(t, 100)
+	for i := uint64(1); i <= 3; i++ {
+		apply(t, s, testRecord(fmt.Sprintf("rkey%d", i), i))
+	}
+	apply(t, s, testRecord("rkey1", 10)) // update, same record
+	deleteRecord := testRecord("rkey2", 11)
+	deleteRecord.Action = "delete"
+	deleteRecord.Value = nil
+	deleteRecord.CID = ""
+	apply(t, s, deleteRecord)
+	stats, err := s.Stats(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Records != 2 || stats.Tombstones != 1 {
+		t.Fatalf("unexpected record counts: %+v", stats)
+	}
+	if stats.Collections[testCollection] != 2 {
+		t.Fatalf("unexpected per-collection counts: %+v", stats.Collections)
+	}
+	if stats.ChangesRetained != 5 || stats.Head != 5 || stats.OldestRetained != 1 {
+		t.Fatalf("unexpected change window: %+v", stats)
+	}
+	if stats.Head < stats.Floor {
+		t.Fatalf("window bounds inverted: %+v", stats)
+	}
+}
+
 func TestSchemaVersionIsNotOverwritten(t *testing.T) {
 	for _, version := range []int{0, 7} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {

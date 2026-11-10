@@ -134,6 +134,14 @@ func Run(ctx context.Context, app *arabicaapp.App, opts Options) error {
 	firehoseConfig := firehose.DefaultConfig()
 	firehoseConfig.IndexPath = dbPath
 	firehoseConfig.WantedCollections = app.NSIDs()
+	archiveKey, err := jetstreamAPIKeyFromEnv()
+	if err != nil {
+		return err
+	}
+	if archiveKey != "" {
+		firehoseConfig.APIKey = archiveKey
+		log.Info().Msg("Jetstream archive replay enabled")
+	}
 	if ttlStr := os.Getenv(envPrefix + "_PROFILE_CACHE_TTL"); ttlStr != "" {
 		if ttl, err := time.ParseDuration(ttlStr); err == nil {
 			firehoseConfig.ProfileCacheTTL = int64(ttl.Seconds())
@@ -599,6 +607,30 @@ func validateAppName(name string) error {
 		}
 	}
 	return nil
+}
+
+// jetstreamAPIKeyFromEnv reads the Jetstream archive API key from
+// ARABICA_JETSTREAM_API_KEY, or from the file named by
+// ARABICA_JETSTREAM_API_KEY_FILE for secret mounts. Empty (both unset) keeps
+// the consumer on the public live tail only; an explicitly configured but
+// unreadable file fails startup.
+func jetstreamAPIKeyFromEnv() (string, error) {
+	if key := strings.TrimSpace(os.Getenv("ARABICA_JETSTREAM_API_KEY")); key != "" {
+		return key, nil
+	}
+	path := strings.TrimSpace(os.Getenv("ARABICA_JETSTREAM_API_KEY_FILE"))
+	if path == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read ARABICA_JETSTREAM_API_KEY_FILE: %w", err)
+	}
+	key := strings.TrimSpace(string(data))
+	if key == "" {
+		return "", fmt.Errorf("ARABICA_JETSTREAM_API_KEY_FILE %s is empty", path)
+	}
+	return key, nil
 }
 
 // runBackfill collects DIDs from the registry and the known-dids file,
