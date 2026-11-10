@@ -364,9 +364,12 @@ func StartHarnessRuntime(ctx context.Context, dataDir string, opts *HarnessOptio
 	// Wire up the firehose consumer before creating accounts so events are
 	// indexed as they happen.
 	if opts.EnableFirehose {
-		consumer := firehose.NewConsumer(&firehose.Config{
+		consumer, err := firehose.NewConsumer(&firehose.Config{
 			WantedCollections: app.NSIDs(),
 		}, feedIndex)
+		if err != nil {
+			return nil, fmt.Errorf("create firehose consumer: %w", err)
+		}
 		harness.Consumer = consumer
 		harness.ProfileWatcher = firehose.NewProfileWatcher(&firehose.Config{}, feedIndex)
 

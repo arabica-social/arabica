@@ -3,18 +3,22 @@ package firehose
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
-	"tangled.org/arabica.social/arabica/internal/metrics"
-	atpjetstream "tangled.org/pdewey.com/atp/jetstream"
-
+	js "github.com/bluesky-social/jetstream"
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
+
+	"tangled.org/arabica.social/arabica/internal/metrics"
 )
 
 // JetstreamCommit represents the commit data within a Jetstream event.
-// REFACTOR: replace with commit type from upstream jetstream library
 type JetstreamCommit struct {
 	Rev        string          `json:"rev"`
 	Operation  string          `json:"operation"` // "create", "update", "delete"
@@ -26,7 +30,6 @@ type JetstreamCommit struct {
 
 // JetstreamIdentity represents the identity payload of a Jetstream event.
 // Emitted when a DID's handle or PDS endpoint changes.
-// REFACTOR: replace with commit type from upstream jetstream library
 type JetstreamIdentity struct {
 	DID    string `json:"did"`
 	Handle string `json:"handle,omitempty"`
@@ -36,7 +39,6 @@ type JetstreamIdentity struct {
 
 // JetstreamAccount represents the account payload of a Jetstream event.
 // Status is one of "active", "deleted", "deactivated", "suspended", "takendown".
-// REFACTOR: replace with commit type from upstream jetstream library
 type JetstreamAccount struct {
 	Active bool   `json:"active"`
 	DID    string `json:"did"`
@@ -47,8 +49,7 @@ type JetstreamAccount struct {
 
 // JetstreamEvent represents an event from Jetstream. Retained as a package-local
 // type so integration tests and ProfileWatcher can pass events through
-// ProcessEvent without depending on the upstream atp/jetstream Event shape.
-// REFACTOR: replace with commit type from upstream jetstream library
+// ProcessEvent without depending on the upstream jetstream v2 Event shape.
 type JetstreamEvent struct {
 	DID      string             `json:"did"`
 	TimeUS   int64              `json:"time_us"`
@@ -58,56 +59,93 @@ type JetstreamEvent struct {
 	Account  *JetstreamAccount  `json:"account,omitempty"`
 }
 
+// timeCursorFloor mirrors the upstream jetstream heuristic that separates a
+// unix-microsecond timestamp cursor (>= 10^15) from a per-instance sequence
+// cursor. Batch.LastCursor returns the witnessed timestamp under
+// WithCursorMode(CursorTime); the guard keeps a sequence number from being
+// persisted if that mode ever changes.
+const timeCursorFloor = 1_000_000_000_000_000
+
 // Consumer consumes events from Jetstream and indexes them. Connection
-// lifecycle, decompression, and cursor persistence are delegated to the
-// atp/jetstream package; this type owns the arabica-specific indexing
-// pipeline and metrics.
+// lifecycle, host failover, decompression, and reconnection are delegated to
+// the upstream jetstream v2 client; this type owns the arabica-specific
+// indexing pipeline, cursor persistence, and metrics. A supervisor loop
+// resubscribes from the persisted cursor if the client reports a terminal
+// stream error.
 type Consumer struct {
 	config    *Config
 	index     *FeedIndex
 	wantedSet map[string]struct{} // membership lookup over config.WantedCollections
-	upstream  *atpjetstream.Consumer
-	remote    *remoteImporter
+	hosts     []string
+
+	clientMu     sync.Mutex
+	client       *js.Client
+	clientLogger *slog.Logger
+
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	stopOnce  sync.Once
+	connected atomic.Bool
+	cursor    atomic.Int64
+
+	remote *remoteImporter
 }
 
-// NewConsumer creates a new Jetstream consumer
-func NewConsumer(config *Config, index *FeedIndex) *Consumer {
+// NewConsumer creates a new Jetstream consumer. The subscription is validated
+// eagerly so a malformed collection NSID fails startup instead of silently
+// delivering nothing.
+func NewConsumer(config *Config, index *FeedIndex) (*Consumer, error) {
 	wantedSet := make(map[string]struct{}, len(config.WantedCollections))
 	for _, coll := range config.WantedCollections {
 		wantedSet[coll] = struct{}{}
 	}
 
 	c := &Consumer{
-		config:    config,
-		index:     index,
-		wantedSet: wantedSet,
+		config:       config,
+		index:        index,
+		wantedSet:    wantedSet,
+		hosts:        config.Endpoints,
+		clientLogger: slog.New(zerolog.NewSlogHandler(log.Logger.With().Str("component", "jetstream").Logger())),
+	}
+	if len(c.hosts) == 0 {
+		c.hosts = DefaultJetstreamEndpoints
 	}
 
-	if cursor, err := index.GetCursor(context.Background()); err == nil && cursor > 0 {
+	cursor, err := index.GetCursor(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("read stored cursor: %w", err)
+	}
+	if cursor > 0 {
+		c.cursor.Store(cursor)
 		log.Info().Int64("cursor", cursor).Msg("firehose: loaded cursor from index")
 	}
 
-	c.upstream = atpjetstream.New(&atpjetstream.Config{
-		Endpoints:         config.Endpoints,
-		WantedCollections: config.WantedCollections,
-		Compress:          config.Compress,
-		CursorStore:       index,
-		OnConnect: func() {
-			metrics.FirehoseConnectionState.Set(1)
-			log.Info().Str("endpoint", c.upstream.CurrentEndpoint()).Msg("firehose: connected to Jetstream")
-			c.index.SetReady(true)
-		},
-		OnDisconnect: func() {
-			metrics.FirehoseConnectionState.Set(0)
-			log.Warn().Str("endpoint", c.upstream.CurrentEndpoint()).Msg("firehose: disconnected from Jetstream")
-		},
-		OnError: func(err error, _ *atpjetstream.Event) {
-			metrics.FirehoseErrorsTotal.Inc()
-			log.Warn().Err(err).Msg("firehose: event processing error")
-		},
-	}, c.handleEvent)
+	client, err := c.buildClient()
+	if err != nil {
+		return nil, err
+	}
+	c.client = client
+	return c, nil
+}
 
-	return c
+// buildClient constructs a live-tail client. The stored cursor is a
+// unix-microsecond timestamp, so CursorTime mode applies: the client can
+// resume on any host and fail over between hosts, re-delivering the rewind
+// overlap that the indexing pipeline folds idempotently. Identity and
+// account markers are intentionally not filtered out server-side: they keep
+// the connection gauge fresh on an otherwise quiet collection stream and are
+// ignored by handleEvent.
+func (c *Consumer) buildClient() (*js.Client, error) {
+	opts := []js.Option{
+		js.WithCollections(c.config.WantedCollections),
+		js.WithCursorMode(js.CursorTime),
+		js.WithFailoverHosts(c.hosts[1:]...),
+		js.WithLogger(c.clientLogger),
+	}
+	if cursor := c.cursor.Load(); cursor > 0 {
+		opts = append(opts, js.WithLiveCursor(uint64(cursor)))
+	}
+	return js.Subscribe(c.hosts[0], opts...)
 }
 
 // Start begins consuming events in a background goroutine
@@ -116,7 +154,12 @@ func (c *Consumer) Start(ctx context.Context) {
 		c.remote.start(ctx)
 		return
 	}
-	c.upstream.Start(ctx)
+	ctx, c.cancel = context.WithCancel(ctx)
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		c.supervise(ctx)
+	}()
 }
 
 // Stop gracefully stops the consumer
@@ -130,7 +173,21 @@ func (c *Consumer) Stop() {
 		})
 		return
 	}
-	c.upstream.Stop()
+	c.stopOnce.Do(func() {
+		if c.cancel != nil {
+			c.cancel()
+		}
+		c.clientMu.Lock()
+		client := c.client
+		c.client = nil
+		c.clientMu.Unlock()
+		if client != nil {
+			_ = client.Close()
+		}
+	})
+	c.wg.Wait()
+	c.connected.Store(false)
+	metrics.FirehoseConnectionState.Set(0)
 }
 
 // IsConnected reports whether the consumer is connected to Jetstream.
@@ -138,40 +195,145 @@ func (c *Consumer) IsConnected() bool {
 	if c.remote != nil {
 		return c.remote.connected.Load()
 	}
-	return c.upstream.IsConnected()
+	return c.connected.Load()
 }
 
-// handleEvent bridges atp/jetstream events into the arabica indexing pipeline.
-func (c *Consumer) handleEvent(_ context.Context, evt *atpjetstream.Event) error {
-	if evt == nil || evt.Kind != "commit" || evt.Commit == nil {
+// handleEvent bridges jetstream v2 events into the arabica indexing pipeline.
+// Non-commit kinds are ignored here; the ProfileWatcher connection owns
+// identity and account handling.
+func (c *Consumer) handleEvent(_ context.Context, evt *js.Event) error {
+	if evt == nil || evt.Kind != js.KindCommit || evt.Commit == nil {
 		return nil
 	}
 	if !c.isWantedCollection(evt.Commit.Collection) {
 		return nil
 	}
 
-	metrics.FirehoseEventsTotal.WithLabelValues(evt.Commit.Collection, metricOperation(evt.Commit.Operation)).Inc()
+	metrics.FirehoseEventsTotal.WithLabelValues(evt.Commit.Collection, metricOperation(string(evt.Commit.Operation))).Inc()
 
 	log.Debug().
 		Str("did", evt.DID).
 		Str("collection", evt.Commit.Collection).
-		Str("operation", evt.Commit.Operation).
-		Str("rkey", evt.Commit.RKey).
+		Str("operation", string(evt.Commit.Operation)).
+		Str("rkey", evt.Commit.Rkey).
 		Msg("firehose: processing event")
 
-	return c.processCommit(JetstreamEvent{
-		DID:    evt.DID,
-		TimeUS: evt.TimeUS,
-		Kind:   evt.Kind,
-		Commit: &JetstreamCommit{
-			Rev:        evt.Commit.Rev,
-			Operation:  evt.Commit.Operation,
-			Collection: evt.Commit.Collection,
-			RKey:       evt.Commit.RKey,
-			Record:     evt.Commit.Record,
-			CID:        evt.Commit.CID,
-		},
-	})
+	event, err := toPipelineEvent(evt)
+	if err != nil {
+		return err
+	}
+	return c.processCommit(event)
+}
+
+// toPipelineEvent converts an upstream jetstream v2 Event into the
+// package-local JetstreamEvent the indexing pipeline consumes. The local
+// shape stays because ProfileWatcher and the integration harness construct
+// events directly.
+func toPipelineEvent(evt *js.Event) (JetstreamEvent, error) {
+	out := JetstreamEvent{DID: evt.DID, TimeUS: evt.TimeUS, Kind: string(evt.Kind)}
+	if evt.Commit == nil {
+		return out, nil
+	}
+	var record json.RawMessage
+	if evt.Commit.Record != nil {
+		data, err := json.Marshal(evt.Commit.Record)
+		if err != nil {
+			return out, fmt.Errorf("marshal record: %w", err)
+		}
+		record = data
+	}
+	out.Commit = &JetstreamCommit{
+		Rev:        evt.Commit.Rev,
+		Operation:  string(evt.Commit.Operation),
+		Collection: evt.Commit.Collection,
+		RKey:       evt.Commit.Rkey,
+		Record:     record,
+		CID:        evt.Commit.CID,
+	}
+	return out, nil
+}
+
+// supervise keeps a live tail running for the life of the consumer. The
+// client reconnects and rotates hosts internally, but a terminal error ends
+// iteration, so this loop resubscribes from the last persisted cursor with
+// backoff.
+func (c *Consumer) supervise(ctx context.Context) {
+	backoff := time.Second
+	const maxBackoff = 30 * time.Second
+	for ctx.Err() == nil {
+		if err := c.stream(ctx); err != nil && ctx.Err() == nil {
+			c.setDisconnected()
+			metrics.FirehoseErrorsTotal.Inc()
+			log.Error().Err(err).Msg("firehose: jetstream stream ended; resubscribing")
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, maxBackoff)
+	}
+}
+
+// stream runs one client's Events iteration to completion, returning only on
+// a terminal error or context cancellation. Recoverable errors, including
+// reconnect notifications after transient failures, are logged and iterated
+// past.
+func (c *Consumer) stream(ctx context.Context) error {
+	client, err := c.buildClient()
+	if err != nil {
+		return err
+	}
+
+	c.clientMu.Lock()
+	c.client = client
+	c.clientMu.Unlock()
+	defer client.Close()
+
+	for batch, err := range client.Events(ctx) {
+		if err != nil {
+			if errors.Is(err, js.ErrFatal) {
+				return err
+			}
+			c.noteStreamError(err)
+			continue
+		}
+		c.connected.Store(true)
+		metrics.FirehoseConnectionState.Set(1)
+		c.index.SetReady(true)
+		for i := range batch.Events() {
+			if err := c.handleEvent(ctx, &batch.Events()[i]); err != nil {
+				metrics.FirehoseErrorsTotal.Inc()
+				log.Warn().Err(err).Msg("firehose: event processing error")
+			}
+		}
+		if cursor := batch.LastCursor(); cursor >= timeCursorFloor {
+			c.persistCursor(ctx, int64(cursor))
+		}
+	}
+	return ctx.Err()
+}
+
+func (c *Consumer) noteStreamError(err error) {
+	c.setDisconnected()
+	metrics.FirehoseErrorsTotal.Inc()
+	if errors.Is(err, js.ErrCursorClamped) {
+		log.Warn().Err(err).Msg("firehose: cursor older than server retention; events before the retention floor were missed")
+		return
+	}
+	log.Warn().Err(err).Msg("firehose: jetstream stream error")
+}
+
+func (c *Consumer) setDisconnected() {
+	c.connected.Store(false)
+	metrics.FirehoseConnectionState.Set(0)
+}
+
+func (c *Consumer) persistCursor(ctx context.Context, cursor int64) {
+	c.cursor.Store(cursor)
+	if err := c.index.SetCursor(ctx, cursor); err != nil {
+		log.Warn().Err(err).Msg("firehose: failed to persist cursor")
+	}
 }
 
 // ProcessEvent processes a single Jetstream event through the indexing pipeline.

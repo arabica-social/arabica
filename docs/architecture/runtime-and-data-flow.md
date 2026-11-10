@@ -101,6 +101,17 @@ also enumerate existing repository records into the same index. Feed, social,
 notification, witness, and Explore capabilities share this SQLite-backed runtime
 while retaining separate query responsibilities.
 
+The main record consumer speaks Jetstream v2 (`network.bsky.jetstream.subscribeEvents`
+via the `github.com/bluesky-social/jetstream` client): it live-tails the app's
+collections across the public hosts with failover, resumes from a persisted
+unix-microsecond witnessed-time cursor, and folds the at-least-once re-delivery
+overlap idempotently. Identity and account markers arrive unfiltered by the
+collection subscription and keep the connection health signal fresh. A cursor
+older than the server's retention window is clamped with a warning; per-DID PDS
+backfill remains the repair path for a missed range. The profile watcher
+connection still speaks Jetstream v1 (`/subscribe`), whose runtime
+`options_update` frames it depends on for its DID-filter changes.
+
 ### Identity Reconciliation
 
 Jetstream identity events are untrusted refresh hints for known or registered

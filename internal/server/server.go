@@ -197,7 +197,10 @@ func Run(ctx context.Context, app *arabicaapp.App, opts Options) error {
 			return err
 		}
 	} else {
-		firehoseConsumer = firehose.NewConsumer(firehoseConfig, feedIndex)
+		firehoseConsumer, err = firehose.NewConsumer(firehoseConfig, feedIndex)
+		if err != nil {
+			return fmt.Errorf("create firehose consumer: %w", err)
+		}
 	}
 	firehoseConsumer.Start(ctx)
 

@@ -2,15 +2,18 @@
 // It indexes records into a local SQLite database for fast feed queries.
 package firehose
 
-// Default Jetstream public endpoints. The consumer rotates through this list
-// on connection failure, so mixing operators (bsky.network, fire.hose.cam)
-// gives us resilience against single-provider outages.
+// Default Jetstream public endpoints. All listed hosts serve the jetstream v2
+// protocol: the main consumer's v2 client normalizes each entry to its host
+// (dropping the path), while the ProfileWatcher's v1-era client still dials
+// the full /subscribe URL until it migrates. Third-party v1-only relays are
+// excluded because the v2 client cannot fail over to them.
 var DefaultJetstreamEndpoints = []string{
+	"wss://jetstream.us-east.bsky.network/subscribe",
+	"wss://jetstream.us-west.bsky.network/subscribe",
 	"wss://jetstream1.us-east.bsky.network/subscribe",
-	"wss://jetstream2.us-east.bsky.network/subscribe",
 	"wss://jetstream1.us-west.bsky.network/subscribe",
+	"wss://jetstream2.us-east.bsky.network/subscribe",
 	"wss://jetstream2.us-west.bsky.network/subscribe",
-	"wss://jetstream1.us-east.fire.hose.cam/subscribe",
 }
 
 // NSIDBlueskyProfile is the AT Protocol collection for user profile records.
@@ -24,9 +27,6 @@ type Config struct {
 
 	// WantedCollections filters events to specific collection NSIDs
 	WantedCollections []string
-
-	// Compress enables zstd compression (~56% bandwidth reduction)
-	Compress bool
 
 	// IndexPath is the path to the SQLite feed index database
 	IndexPath string
@@ -43,7 +43,6 @@ func DefaultConfig() *Config {
 	return &Config{
 		Endpoints:         DefaultJetstreamEndpoints,
 		WantedCollections: nil,
-		Compress:          true, // atp/jetstream embeds the shared zstd dictionary
 		IndexPath:         "",   // Will be set based on data directory
 		ProfileCacheTTL:   3600, // 1 hour
 	}
