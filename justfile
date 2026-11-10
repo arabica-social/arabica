@@ -92,6 +92,12 @@ herdr-spa-dev-stop:
         [[ -z "$workspace_id" ]] || herdr workspace close "$workspace_id" >/dev/null
     done
 
+# Run a throwaway Tab + shared record index for local sync development.
+# State and generated passwords live under tmp/sync-dev/. Offline by default;
+# SYNC_DEV_LIVE=1 connects to public Jetstream/Lightrail. Ctrl-C stops both.
+sync-dev:
+    @./scripts/run-sync-dev.sh
+
 container-build image='arabica:local' engine='docker':
     @"{{ engine }}" build --file deploy/Dockerfile --tag "{{ image }}" .
 
