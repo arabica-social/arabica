@@ -95,6 +95,15 @@ herdr-spa-dev-stop:
 container-build image='arabica:local' engine='docker':
     @"{{ engine }}" build --file deploy/Dockerfile --tag "{{ image }}" .
 
+# Build and start the portable image using the persistent local Compose volume.
+container-run engine='docker':
+    @"{{ engine }}" compose --file deploy/compose.yaml up --build --detach
+
+# Build and load the working-tree Nix image without triggering a Dockerfile build.
+container-nix-run engine='docker': container-nix-build
+    @"{{ engine }}" load --input result-container
+    @"{{ engine }}" compose --file deploy/compose.yaml up --no-build --pull never --detach
+
 container-nix-build:
     @nix build --impure --file nix/build-container.nix --out-link result-container
 

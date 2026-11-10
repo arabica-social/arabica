@@ -58,11 +58,22 @@ immutable digest. The build does not publish images automatically.
 ## Run locally
 
 ```sh
-docker compose --file deploy/compose.yaml up --build --detach
+just container-run
+# Or build/load the Nix image and run it instead:
+just container-nix-run
 # Open http://127.0.0.1:18910
 docker compose --file deploy/compose.yaml logs --follow
 docker compose --file deploy/compose.yaml down
 ```
+
+Both helpers start in the background using `deploy/compose.yaml`; no extra script
+is needed. `container-run` builds the Dockerfile image, while `container-nix-run`
+builds the current working tree with Nix, loads `result-container`, and starts
+Compose without rebuilding or pulling an image. Both accept an optional engine
+argument (default `docker`). They use the same Compose service and data volume;
+switching image types replaces the service, not its database. Stop it with the
+`compose down` command above; neither helper deletes volumes. Without `just`, use
+`docker compose --file deploy/compose.yaml up --build --detach`.
 
 Compose stores its own database in the Docker-managed `arabica-data` volume
 (normally named `arabica_arabica-data`). It does not mount or modify your normal
