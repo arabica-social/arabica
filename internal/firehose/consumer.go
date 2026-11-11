@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -230,7 +229,7 @@ func (c *Consumer) handleEvent(_ context.Context, evt *js.Event) error {
 	if err != nil {
 		return err
 	}
-	return c.processCommit(event)
+	return c.orderedCommit(event)
 }
 
 // toPipelineEvent converts an upstream jetstream v2 Event into the
@@ -297,6 +296,7 @@ func (c *Consumer) supervise(ctx context.Context) {
 // that live tail.
 func (c *Consumer) replayArchive(ctx context.Context) {
 	from := c.seqCursor.Load()
+	liveFloor := c.cursor.Load()
 	client, err := js.Subscribe(c.hosts[0], []js.Option{
 		js.WithCollections(c.config.WantedCollections),
 		js.WithAPIKey(c.config.APIKey),
@@ -336,16 +336,21 @@ func (c *Consumer) replayArchive(ctx context.Context) {
 			if ev.WitnessedAtUS > lastWitnessed {
 				lastWitnessed = ev.WitnessedAtUS
 			}
+			if liveFloor >= timeCursorFloor && ev.WitnessedAtUS <= liveFloor {
+				continue
+			}
 			if err := c.handleEvent(ctx, ev); err != nil {
 				metrics.FirehoseErrorsTotal.Inc()
-				log.Warn().Err(err).Msg("firehose: event processing error")
+				log.Error().Err(err).Msg("firehose: archive projection failed; retaining previous checkpoint")
+				return
 			}
 		}
 		if lastSeq > c.seqCursor.Load() {
-			c.seqCursor.Store(lastSeq)
-			if err := c.index.SetSeqCursor(context.Background(), lastSeq); err != nil {
-				log.Warn().Err(err).Msg("firehose: failed to persist archive position")
+			if err := c.index.SetSeqCursor(ctx, lastSeq); err != nil {
+				log.Error().Err(err).Msg("firehose: failed to persist archive position")
+				return
 			}
+			c.seqCursor.Store(lastSeq)
 		}
 		if lastWitnessed >= timeCursorFloor && lastWitnessed > c.cursor.Load() {
 			c.persistCursor(ctx, lastWitnessed)
@@ -392,7 +397,7 @@ func (c *Consumer) stream(ctx context.Context) error {
 		for i := range batch.Events() {
 			if err := c.handleEvent(ctx, &batch.Events()[i]); err != nil {
 				metrics.FirehoseErrorsTotal.Inc()
-				log.Warn().Err(err).Msg("firehose: event processing error")
+				return fmt.Errorf("process live event: %w", err)
 			}
 		}
 		if cursor := batch.LastCursor(); cursor >= timeCursorFloor {
@@ -434,7 +439,7 @@ func (c *Consumer) ProcessEvent(event JetstreamEvent) error {
 	if !c.isWantedCollection(event.Commit.Collection) {
 		return nil
 	}
-	return c.processCommit(event)
+	return c.orderedCommit(event)
 }
 
 // metricOperation bounds the remote operation value before it becomes a
@@ -458,142 +463,6 @@ func (c *Consumer) isWantedCollection(collection string) bool {
 	}
 	_, ok := c.wantedSet[collection]
 	return ok
-}
-
-func (c *Consumer) processCommit(event JetstreamEvent) error {
-	commit := event.Commit
-
-	switch commit.Operation {
-	case "create", "update":
-		if commit.Record == nil {
-			return nil
-		}
-		if err := c.index.UpsertRecord(
-			context.Background(),
-			event.DID,
-			commit.Collection,
-			commit.RKey,
-			commit.CID,
-			commit.Record,
-			event.TimeUS,
-		); err != nil {
-			return fmt.Errorf("failed to upsert record: %w", err)
-		}
-
-		// Special handling for likes - index for counts. Matches any
-		// app's like collection (matched by the ".like" suffix).
-		if strings.HasSuffix(commit.Collection, ".like") {
-			var recordData map[string]any
-			if err := json.Unmarshal(commit.Record, &recordData); err == nil {
-				if subject, ok := recordData["subject"].(map[string]any); ok {
-					if subjectURI, ok := subject["uri"].(string); ok {
-						if err := c.index.UpsertLike(context.Background(), event.DID, commit.RKey, subjectURI); err != nil {
-							log.Warn().Err(err).Str("did", event.DID).Str("subject", subjectURI).Msg("failed to index like")
-						}
-						// Replayed history never notifies, matching PDS
-						// backfill behavior.
-						if !c.replaying.Load() {
-							c.index.CreateLikeNotification(event.DID, subjectURI)
-						}
-					}
-				}
-			}
-		}
-
-		// Special handling for comments - index for counts and retrieval.
-		// Matches any app's comment collection.
-		if strings.HasSuffix(commit.Collection, ".comment") {
-			var recordData map[string]any
-			if err := json.Unmarshal(commit.Record, &recordData); err == nil {
-				if subject, ok := recordData["subject"].(map[string]any); ok {
-					if subjectURI, ok := subject["uri"].(string); ok {
-						text, _ := recordData["text"].(string)
-						var createdAt time.Time
-						if createdAtStr, ok := recordData["createdAt"].(string); ok {
-							if parsed, err := time.Parse(time.RFC3339, createdAtStr); err == nil {
-								createdAt = parsed
-							} else {
-								createdAt = time.Now()
-							}
-						} else {
-							createdAt = time.Now()
-						}
-						// Extract optional parent URI for threading
-						var parentURI string
-						if parent, ok := recordData["parent"].(map[string]any); ok {
-							parentURI, _ = parent["uri"].(string)
-						}
-						if err := c.index.UpsertComment(context.Background(), event.DID, commit.RKey, subjectURI, parentURI, commit.CID, text, createdAt); err != nil {
-							log.Warn().Err(err).Str("did", event.DID).Str("subject", subjectURI).Msg("failed to index comment")
-						}
-						// Replayed history never notifies, matching PDS
-						// backfill behavior.
-						if !c.replaying.Load() {
-							c.index.CreateCommentNotification(event.DID, subjectURI, parentURI)
-						}
-					}
-				}
-			}
-		}
-
-	case "delete":
-		// Special handling for likes - need to look up subject URI before delete
-		if strings.HasSuffix(commit.Collection, ".like") {
-			// Try to get the existing record to find its subject
-			if existingRecord, err := c.index.GetRecord(
-				context.Background(),
-				fmt.Sprintf("at://%s/%s/%s", event.DID, commit.Collection, commit.RKey),
-			); err == nil && existingRecord != nil {
-				var recordData map[string]any
-				if err := json.Unmarshal(existingRecord.Record, &recordData); err == nil {
-					if subject, ok := recordData["subject"].(map[string]any); ok {
-						if subjectURI, ok := subject["uri"].(string); ok {
-							if err := c.index.DeleteLike(context.Background(), event.DID, subjectURI); err != nil {
-								log.Warn().Err(err).Str("did", event.DID).Str("subject", subjectURI).Msg("failed to delete like index")
-							}
-							c.index.DeleteLikeNotification(event.DID, subjectURI)
-						}
-					}
-				}
-			}
-		}
-
-		// Special handling for comments - need to look up subject URI before delete
-		if strings.HasSuffix(commit.Collection, ".comment") {
-			// Try to get the existing record to find its subject
-			if existingRecord, err := c.index.GetRecord(
-				context.Background(),
-				fmt.Sprintf("at://%s/%s/%s", event.DID, commit.Collection, commit.RKey),
-			); err == nil && existingRecord != nil {
-				var recordData map[string]any
-				if err := json.Unmarshal(existingRecord.Record, &recordData); err == nil {
-					if subject, ok := recordData["subject"].(map[string]any); ok {
-						if subjectURI, ok := subject["uri"].(string); ok {
-							var parentURI string
-							if parent, ok := recordData["parent"].(map[string]any); ok {
-								parentURI, _ = parent["uri"].(string)
-							}
-							if err := c.index.DeleteComment(context.Background(), event.DID, commit.RKey, subjectURI); err != nil {
-								log.Warn().Err(err).Str("did", event.DID).Str("subject", subjectURI).Msg("failed to delete comment index")
-							}
-							c.index.DeleteCommentNotification(event.DID, subjectURI, parentURI)
-						}
-					}
-				}
-			}
-		}
-
-		if err := c.index.DeleteRecord(
-			context.Background(),
-			event.DID,
-			commit.Collection,
-			commit.RKey,
-		); err != nil {
-			return fmt.Errorf("failed to delete record: %w", err)
-		}
-	}
-
-	return nil
 }
 
 // BackfillDID backfills records for a specific DID using the consumer's

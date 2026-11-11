@@ -123,6 +123,22 @@ active, unsealed segment is covered by the live tail's time-cursor resume. An
 archive failure such as a rejected key logs and falls back to the public live
 tail, which is never sent the key.
 
+Ordering is guarded by a durable per-URI `jetstream_record_state` row
+(latest applied revision, witnessed time, and a local-write fence), written in
+the same transaction as the record projection. A replayed event never applies
+an older or equal revision, never touches a URI fenced by a local write-through
+entry, and archive events witnessed at or before the pre-replay saved live
+cursor are skipped wholesale, so replay can neither resurrect deleted records
+nor overwrite newer live state. A validation failure on one record (for
+example a like without a usable subject) indexes the record body without its
+social projection instead of failing the stream. Storage failures still stop
+replay without advancing the archived position, and the whole sweep is
+resumable from it. On a database created before this table existed,
+already-projected URIs carry no revision metadata, so replay skips their
+archive events; combined with the cursor barrier, a historical record that was
+never projected but was first published before the saved live cursor is not
+recovered by replay — per-DID PDS backfill remains the repair path.
+
 ### Identity Reconciliation
 
 Jetstream identity events are untrusted refresh hints for known or registered
@@ -164,7 +180,11 @@ follows changes with a durable cursor, and keeps the profile watcher on the
 local Jetstream path. The instance's database stays the only owner of its
 operational state, and PDS authority and dirty-collection guards are unchanged.
 Historical and snapshot records never generate notifications, and a local
-write-through entry is never overwritten by a stale remote revision. See
+write-through entry is never overwritten by a stale remote revision. Invalid
+social projection records are quarantined per URI in the instance database,
+with a warning and durable reason; valid records and cursor progress commit
+atomically without leaving the rejected record's stale social state actionable.
+Storage failures still roll back the page. See
 [ADR-008](../adr/ADR-008-shared-record-index.md),
 [the record index API](../api/record-index.md), and
 [Nix installation](../nix-install.md#optional-tab-sidecar-scaffold).

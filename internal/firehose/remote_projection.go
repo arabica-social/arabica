@@ -11,7 +11,22 @@ import (
 	"tangled.org/arabica.social/arabica/internal/recordindex"
 )
 
+type invalidRemoteProjection struct {
+	reason string
+}
+
+func (e *invalidRemoteProjection) Error() string { return e.reason }
+
 func (r *remoteImporter) project(ctx context.Context, tx *sql.Tx, record recordindex.Record) error {
+	if record.Action == "delete" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM remote_quarantine WHERE source=? AND uri=?`, r.source, record.URI()); err != nil {
+			return err
+		}
+	}
+	return projectRecord(ctx, tx, record)
+}
+
+func projectRecord(ctx context.Context, tx *sql.Tx, record recordindex.Record) error {
 	uri := record.URI()
 	like := strings.HasSuffix(record.Collection, ".like")
 	comment := strings.HasSuffix(record.Collection, ".comment")
@@ -26,12 +41,27 @@ func (r *remoteImporter) project(ctx context.Context, tx *sql.Tx, record recordi
 		CreatedAt string `json:"createdAt"`
 	}
 	if record.Action != "delete" {
-		if err := json.Unmarshal(record.Value, &body); err != nil {
-			return err
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(record.Value, &fields); err != nil {
+			return &invalidRemoteProjection{reason: "invalid record object"}
 		}
-	}
-	if (like || comment) && record.Action != "delete" && parseTargetDID(body.Subject.URI) == "" {
-		return fmt.Errorf("invalid social subject")
+		_ = json.Unmarshal(fields["createdAt"], &body.CreatedAt)
+		if like || comment {
+			if err := json.Unmarshal(fields["subject"], &body.Subject); err != nil || parseTargetDID(body.Subject.URI) == "" {
+				return &invalidRemoteProjection{reason: "invalid social subject"}
+			}
+		}
+		if comment {
+			if err := json.Unmarshal(fields["parent"], &body.Parent); len(fields["parent"]) > 0 && err != nil {
+				return &invalidRemoteProjection{reason: "invalid comment parent"}
+			}
+			if body.Parent.URI != "" && parseTargetDID(body.Parent.URI) == "" {
+				return &invalidRemoteProjection{reason: "invalid comment parent"}
+			}
+			if err := json.Unmarshal(fields["text"], &body.Text); len(fields["text"]) > 0 && err != nil {
+				return &invalidRemoteProjection{reason: "invalid comment text"}
+			}
+		}
 	}
 	if like || comment {
 		table, types := "likes", "'like'"
@@ -107,6 +137,32 @@ func (r *remoteImporter) project(ctx context.Context, tx *sql.Tx, record recordi
 		}
 	}
 	return nil
+}
+
+// projectRecordWithoutSocial indexes a record body while skipping its social
+// projection, after clearing any prior social rows and notifications for the
+// URI. The Jetstream path uses it for records that fail projection validation
+// so one malformed record never fails or blocks the stream.
+func projectRecordWithoutSocial(ctx context.Context, tx *sql.Tx, record recordindex.Record) error {
+	deletion := record
+	deletion.Action = "delete"
+	if err := projectRecord(ctx, tx, deletion); err != nil {
+		return err
+	}
+	var fields struct {
+		CreatedAt string `json:"createdAt"`
+	}
+	_ = json.Unmarshal(record.Value, &fields)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	created := now
+	if parsed, err := time.Parse(time.RFC3339Nano, fields.CreatedAt); err == nil {
+		created = parsed.UTC().Format(time.RFC3339Nano)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO records(uri,did,collection,rkey,record,cid,indexed_at,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(uri) DO UPDATE SET record=excluded.record,cid=excluded.cid,indexed_at=excluded.indexed_at,created_at=excluded.created_at`, record.URI(), record.DID, record.Collection, record.RKey, string(record.Value), record.CID, now, created); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO known_dids(did) VALUES(?)`, record.DID)
+	return err
 }
 
 func (r *remoteImporter) reconcile(ctx context.Context, p remoteProgress) (bool, error) {

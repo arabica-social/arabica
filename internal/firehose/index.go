@@ -53,6 +53,7 @@ type CachedProfile struct {
 
 // FeedIndex provides persistent storage for firehose events
 type FeedIndex struct {
+	ingestionMu    sync.Mutex
 	preferencesMu  sync.Mutex
 	db             *sql.DB
 	publicClient   *atp.PublicClient
@@ -158,6 +159,7 @@ func (idx *FeedIndex) exploreAppName() string {
 var schemaNoTrailingPragma string
 
 const feedIndexSQLiteParams = "?_pragma=busy_timeout(5000)" +
+	"&_txlock=immediate" +
 	"&_pragma=journal_mode(WAL)" +
 	"&_pragma=synchronous(NORMAL)" +
 	"&_pragma=foreign_keys(ON)" +
@@ -252,6 +254,9 @@ func NewFeedIndex(path string, profileTTL time.Duration, opts ...FeedIndexOption
 		log.Warn().Err(err).Msg("did_by_handle backfill failed; lookups will populate lazily")
 	}
 	idx.ensureExploreIndex(context.Background())
+	if err := idx.repairPendingJetstreamExplore(context.Background()); err != nil {
+		idx.markExploreDirty(context.Background(), err)
+	}
 
 	// If the database already has records from a previous run, mark ready immediately
 	// so the feed is served from persisted data while the firehose reconnects.
@@ -490,6 +495,13 @@ func (idx *FeedIndex) deleteAccountContent(ctx context.Context, did string, pres
 
 // UpsertWitnessRecord implements atproto.WitnessCache for write-through caching.
 func (idx *FeedIndex) UpsertWitnessRecord(ctx context.Context, did, collection, rkey, cid string, record json.RawMessage) error {
+	idx.ingestionMu.Lock()
+	defer idx.ingestionMu.Unlock()
+	if !idx.witness.remote {
+		if err := idx.fenceArchive(ctx, did, collection, rkey); err != nil {
+			return err
+		}
+	}
 	return idx.UpsertRecord(ctx, did, collection, rkey, cid, record, time.Now().UnixMicro())
 }
 
@@ -497,17 +509,40 @@ func (idx *FeedIndex) UpsertWitnessRecord(ctx context.Context, did, collection, 
 // without touching cid. No-op when the row does not yet exist — the firehose
 // event for this commit will INSERT it with the real cid.
 func (idx *FeedIndex) UpdateWitnessRecord(ctx context.Context, did, collection, rkey string, record json.RawMessage) error {
+	idx.ingestionMu.Lock()
+	defer idx.ingestionMu.Unlock()
+	if !idx.witness.remote {
+		if err := idx.fenceArchive(ctx, did, collection, rkey); err != nil {
+			return err
+		}
+	}
 	return idx.witness.update(ctx, did, collection, rkey, record)
 }
 
 // UpsertWitnessRecordBatch implements atproto.WitnessCache batch upsert.
 // All records are inserted in a single transaction for efficiency.
 func (idx *FeedIndex) UpsertWitnessRecordBatch(ctx context.Context, records []atproto.WitnessWriteRecord) error {
+	idx.ingestionMu.Lock()
+	defer idx.ingestionMu.Unlock()
+	if !idx.witness.remote {
+		for _, record := range records {
+			if err := idx.fenceArchive(ctx, record.DID, record.Collection, record.RKey); err != nil {
+				return err
+			}
+		}
+	}
 	return idx.witness.upsertBatch(ctx, records)
 }
 
 // DeleteWitnessRecord implements atproto.WitnessCache for write-through caching.
 func (idx *FeedIndex) DeleteWitnessRecord(ctx context.Context, did, collection, rkey string) error {
+	idx.ingestionMu.Lock()
+	defer idx.ingestionMu.Unlock()
+	if !idx.witness.remote {
+		if err := idx.fenceArchive(ctx, did, collection, rkey); err != nil {
+			return err
+		}
+	}
 	return idx.DeleteRecord(ctx, did, collection, rkey)
 }
 

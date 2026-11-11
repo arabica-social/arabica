@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/rs/zerolog/log"
- "github.com/bluesky-social/indigo/atproto/syntax"
 	"tangled.org/arabica.social/arabica/internal/metrics"
 	"tangled.org/arabica.social/arabica/internal/recordindex"
 )
@@ -41,6 +41,7 @@ type remoteProgress struct {
 const remoteSchema = `
 CREATE TABLE IF NOT EXISTS remote_sources(source TEXT PRIMARY KEY, cursor TEXT NOT NULL DEFAULT '', next TEXT NOT NULL DEFAULT '', watermark TEXT NOT NULL DEFAULT '', phase TEXT NOT NULL DEFAULT 'snapshot', generation INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS remote_records(source TEXT NOT NULL, uri TEXT NOT NULL, did TEXT NOT NULL, collection TEXT NOT NULL, rkey TEXT NOT NULL, rev TEXT NOT NULL, action TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(source,uri));
+CREATE TABLE IF NOT EXISTS remote_quarantine(source TEXT NOT NULL, uri TEXT NOT NULL, rev TEXT NOT NULL, reason TEXT NOT NULL, quarantined_at TEXT NOT NULL, PRIMARY KEY(source,uri));
 CREATE INDEX IF NOT EXISTS remote_records_seen ON remote_records(source,seen);
 CREATE TABLE IF NOT EXISTS remote_fences(uri TEXT PRIMARY KEY, record TEXT NOT NULL, deleted INTEGER NOT NULL, rev TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS remote_mode(id INTEGER PRIMARY KEY CHECK(id=1), importing INTEGER NOT NULL DEFAULT 0);
@@ -138,7 +139,7 @@ func (r *remoteImporter) step(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, r.recoverCursor(ctx, err)
 		}
-		if len(page.Records) > recordindex.MaxPageSize || (page.Next != "" && len(page.Records)==0) || page.Cursor == "" || (p.watermark != "" && page.Cursor != p.watermark) || (page.Next != "" && page.Next == p.next) {
+		if len(page.Records) > recordindex.MaxPageSize || (page.Next != "" && len(page.Records) == 0) || page.Cursor == "" || (p.watermark != "" && page.Cursor != p.watermark) || (page.Next != "" && page.Next == p.next) {
 			return false, errors.New("invalid snapshot page")
 		}
 		for i := range page.Records {
@@ -155,7 +156,7 @@ func (r *remoteImporter) step(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, r.recoverCursor(ctx, err)
 	}
-	if len(page.Changes) > recordindex.MaxPageSize || page.Cursor == "" || (page.HasMore && (page.Cursor == p.cursor || len(page.Changes)==0)) {
+	if len(page.Changes) > recordindex.MaxPageSize || page.Cursor == "" || (page.HasMore && (page.Cursor == p.cursor || len(page.Changes) == 0)) {
 		return false, errors.New("invalid changes page")
 	}
 	records := make([]recordindex.Record, 0, len(page.Changes))
@@ -201,8 +202,9 @@ func (r *remoteImporter) applyPage(ctx context.Context, records []recordindex.Re
 	if _, err = tx.ExecContext(ctx, `UPDATE remote_mode SET importing=1 WHERE id=1`); err != nil {
 		return err
 	}
+	var rejected []remoteRejection
 	for _, record := range records {
-		if err = r.apply(ctx, tx, record, p.generation); err != nil {
+		if err = r.apply(ctx, tx, record, p.generation, &rejected); err != nil {
 			return err
 		}
 	}
@@ -217,17 +219,35 @@ func (r *remoteImporter) applyPage(ctx context.Context, records []recordindex.Re
 	if _, err = tx.ExecContext(ctx, `UPDATE remote_mode SET importing=0 WHERE id=1`); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	for _, rejection := range rejected {
+		log.Warn().Str("source", r.source).Str("uri", rejection.uri).Str("rev", rejection.rev).Str("reason", rejection.reason).Msg("invalid remote record revision excluded from projection")
+	}
+	return nil
+}
+
+type remoteRejection struct {
+	uri, rev, reason string
 }
 
 func (r *remoteImporter) validate(record recordindex.Record) error {
 	if _, ok := r.wanted[record.Collection]; !ok {
 		return errors.New("unexpected record collection")
 	}
-	if _,err:=syntax.ParseDID(record.DID);err!=nil{return errors.New("invalid record DID")}
- if _,err:=syntax.ParseRecordKey(record.RKey);err!=nil{return errors.New("invalid record key")}
- if _,err:=syntax.ParseTID(record.Rev);err!=nil{return errors.New("invalid record revision")}
- if _,err:=syntax.ParseNSID(record.Collection);err!=nil{return errors.New("invalid record collection")}
+	if _, err := syntax.ParseDID(record.DID); err != nil {
+		return errors.New("invalid record DID")
+	}
+	if _, err := syntax.ParseRecordKey(record.RKey); err != nil {
+		return errors.New("invalid record key")
+	}
+	if _, err := syntax.ParseTID(record.Rev); err != nil {
+		return errors.New("invalid record revision")
+	}
+	if _, err := syntax.ParseNSID(record.Collection); err != nil {
+		return errors.New("invalid record collection")
+	}
 	switch record.Action {
 	case "create", "update":
 		var body map[string]json.RawMessage
@@ -247,20 +267,20 @@ func (r *remoteImporter) validate(record recordindex.Record) error {
 	return nil
 }
 
-func (r *remoteImporter) apply(ctx context.Context, tx *sql.Tx, record recordindex.Record, generation int64) error {
+func (r *remoteImporter) apply(ctx context.Context, tx *sql.Tx, record recordindex.Record, generation int64, rejected *[]remoteRejection) error {
 	if err := r.validate(record); err != nil {
 		return err
 	}
 	uri := record.URI()
 	var prior, priorAction string
-	err := tx.QueryRowContext(ctx, `SELECT rev,action FROM remote_records WHERE source=? AND uri=?`, r.source, uri).Scan(&prior,&priorAction)
+	err := tx.QueryRowContext(ctx, `SELECT rev,action FROM remote_records WHERE source=? AND uri=?`, r.source, uri).Scan(&prior, &priorAction)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO remote_records(source,uri,did,collection,rkey,rev,action,seen) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source,uri) DO UPDATE SET seen=excluded.seen`, r.source, uri, record.DID, record.Collection, record.RKey, record.Rev, record.Action, generation); err != nil {
 		return err
 	}
-	if prior != "" && (record.Rev < prior || (record.Rev==prior && priorAction!="absent")) {
+	if prior != "" && (record.Rev < prior || (record.Rev == prior && priorAction != "absent")) {
 		return nil
 	}
 	var fenceBody, fenceRev string
@@ -283,6 +303,20 @@ func (r *remoteImporter) apply(ctx context.Context, tx *sql.Tx, record recordind
 		}
 	}
 	if err = r.project(ctx, tx, record); err != nil {
+		var invalid *invalidRemoteProjection
+		if !errors.As(err, &invalid) {
+			return err
+		}
+		deletion := record
+		deletion.Action = "delete"
+		if err = r.project(ctx, tx, deletion); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO remote_quarantine(source,uri,rev,reason,quarantined_at) VALUES(?,?,?,?,?) ON CONFLICT(source,uri) DO UPDATE SET rev=excluded.rev,reason=excluded.reason,quarantined_at=excluded.quarantined_at`, r.source, uri, record.Rev, invalid.reason, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+		*rejected = append(*rejected, remoteRejection{uri: uri, rev: record.Rev, reason: invalid.reason})
+	} else if _, err = tx.ExecContext(ctx, `DELETE FROM remote_quarantine WHERE source=? AND uri=?`, r.source, uri); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE remote_records SET rev=?,action=? WHERE source=? AND uri=?`, record.Rev, record.Action, r.source, uri)

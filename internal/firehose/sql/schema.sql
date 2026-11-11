@@ -198,3 +198,12 @@ CREATE TABLE IF NOT EXISTS oauth_auth_requests (
     data       TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS jetstream_record_state (
+    uri TEXT PRIMARY KEY,
+    rev TEXT NOT NULL DEFAULT '',
+    time_us INTEGER NOT NULL DEFAULT 0,
+    local INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS jetstream_explore_pending (uri TEXT PRIMARY KEY);

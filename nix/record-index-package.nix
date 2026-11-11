@@ -6,7 +6,7 @@ buildGo127Module {
     src = ../.;
     filter = import ./source-filter.nix { root = ../.; };
   };
-  vendorHash = "sha256-z++vFgR6/XMM5ppa+7xTL0/ZiQLBew2sM9K+CdtNOt8=";
+  vendorHash = "sha256-pLotCDANif8kAKFN0mPjlPAMJ10Nd9xUDJgwavOsd9U=";
   subPackages = [ "cmd/arabica-index" ];
   checkPhase = ''
     runHook preCheck

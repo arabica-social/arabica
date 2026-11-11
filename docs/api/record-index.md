@@ -99,6 +99,27 @@ cursor pruned from history returns 410; the client must re-snapshot. Repeated
 or stale changes are idempotent: applying the same revision again changes
 nothing.
 
+### Invalid projection records
+
+The shared store validates record envelopes and JSON object/type identity, not
+all application-specific fields. An Arabica importer isolates a supported record
+whose social projection fields have invalid types or a missing/invalid subject.
+It atomically removes that URI's previous record, social rows, and notifications,
+records the latest rejected revision in its local `remote_quarantine` table, and
+advances the page cursor alongside other valid records. Local-write fences and
+revision guards run first, so a rejected source version cannot erase protected
+local or newer state. Non-social fields irrelevant to projection are not decoded;
+invalid `createdAt` values use the normal import-time fallback.
+
+A warning logs the URI, revision, and a fixed reason, never the record body.
+Operators can inspect the instance database with
+`SELECT source, uri, rev, reason, quarantined_at FROM remote_quarantine;`. There is at most one entry per
+source/URI, not one per historical version. A newer valid revision, delete, or
+snapshot reconciliation of an absent record clears it. Repeating a quarantined
+revision is a no-op, including after restart. Database/storage failures and
+invalid envelopes still fail and roll back the whole page; they are not
+quarantined. Upstream records are never modified by this isolation.
+
 ## Retention and recovery
 
 The service retains a bounded number of recent changes (default 100000). A
