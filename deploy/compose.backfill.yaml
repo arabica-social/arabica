@@ -1,0 +1,70 @@
+name: arabica-backfill
+
+x-runtime: &runtime
+  read_only: true
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,size=64m,mode=1777
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  stop_grace_period: 30s
+  restart: unless-stopped
+
+services:
+  tab:
+    <<: *runtime
+    image: arabica-backfill-tab:local
+    build:
+      context: ..
+      dockerfile: deploy/backfill.Dockerfile
+      target: tab
+    network_mode: service:arabica-index
+    depends_on:
+      - arabica-index
+    environment:
+      TAB_JETSTREAM_URL: https://jetstream1.us-east.bsky.network
+      TAB_LIGHT_RAIL_URL: https://lightrail.microcosm.blue
+      TAB_LIGHT_RAIL_SIGNAL_COLLECTIONS: &collections social.arabica.alpha.bean,social.arabica.alpha.brew,social.arabica.alpha.brewer,social.arabica.alpha.comment,social.arabica.alpha.grinder,social.arabica.alpha.like,social.arabica.alpha.recipe,social.arabica.alpha.roaster
+      TAB_COLLECTION_FILTERS: *collections
+      TAB_FULL_NETWORK: "false"
+      TAB_DISABLE_ACKS: "false"
+      TAB_NO_REPLAY: "false"
+      TAB_RESYNC_PARALLELISM: "2"
+      TAB_FIREHOSE_PARALLELISM: "2"
+      TAB_OUTBOX_PARALLELISM: "1"
+      TAB_MAX_DB_CONNS: "4"
+    secrets:
+      - tab-admin-password
+    volumes:
+      - tab-data:/data
+
+  arabica-index:
+    <<: *runtime
+    image: arabica-backfill-index:local
+    build:
+      context: ..
+      dockerfile: deploy/backfill.Dockerfile
+      target: index
+    ports:
+      - "127.0.0.1:${ARABICA_INDEX_HOST_PORT:-2481}:2481"
+    environment:
+      ARABICA_INDEX_LISTEN: 0.0.0.0:2481
+      ARABICA_INDEX_DB_PATH: /data/index.db
+      ARABICA_INDEX_PASSWORD_FILE: /run/secrets/index-reader-password
+      ARABICA_INDEX_TAB_URL: ws://127.0.0.1:2480/channel
+      ARABICA_INDEX_TAB_PASSWORD_FILE: /run/secrets/tab-admin-password
+      ARABICA_INDEX_RETENTION_EVENTS: "100000"
+    secrets:
+      - tab-admin-password
+      - index-reader-password
+    volumes:
+      - index-data:/data
+
+secrets:
+  tab-admin-password:
+    file: ${TAB_ADMIN_PASSWORD_FILE:?Set TAB_ADMIN_PASSWORD_FILE to an absolute runtime password file}
+  index-reader-password:
+    file: ${ARABICA_INDEX_PASSWORD_FILE:?Set ARABICA_INDEX_PASSWORD_FILE to a separate absolute runtime password file}
+
+volumes:
+  tab-data:
+  index-data:

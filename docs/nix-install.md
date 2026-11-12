@@ -268,6 +268,56 @@ and progress. The PDS remains authoritative; this is not a shared application
 database. Enabling either service does not silently change an existing app's
 source: unset `services.arabica.recordIndex.url` retains Jetstream.
 
+### One-command backfill stack
+
+```bash
+nix run .#backfill
+```
+
+This runs the pinned Tab package and `arabica-index` together in the foreground,
+without the Arabica app, SPA build, or OAuth configuration. Both bind only to
+loopback: Tab on port 2480 and the reader API on port 2481. On Ctrl+C or either
+process exiting, the launcher stops both (30-second shutdown grace period).
+It does not restart failures; use the NixOS modules below for unattended services.
+
+State defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/arabica-backfill`.
+Two separate random credentials are created on first start, in `tab-password`
+and `reader-password`; existing files are reused and empty/equal passwords are
+rejected. Password files must use LF (not CRLF) line endings. The directory is created privately, with a lock preventing a second
+launcher from using it. Keep this directory private if moving it elsewhere.
+Passwords are loaded at runtime, never embedded in the Nix store.
+
+| Variable | Default |
+| --- | --- |
+| `ARABICA_BACKFILL_STATE_DIR` | XDG data directory above |
+| `ARABICA_BACKFILL_TAB_PORT` | `2480` |
+| `ARABICA_BACKFILL_INDEX_PORT` | `2481` |
+| `ARABICA_INDEX_RETENTION_EVENTS` | `100000` |
+| `TAB_RESYNC_PARALLELISM` | `2` |
+| `TAB_JETSTREAM_URL` | `https://jetstream1.us-east.bsky.network` |
+| `TAB_LIGHT_RAIL_URL` | `https://lightrail.microcosm.blue` |
+
+Incompatible inherited webhook, outbox-only, and single-collection modes are
+cleared. Collection filters, ACKs and replay are fixed to the same safe defaults as the
+NixOS service. Other index connection/credential environment variables are
+replaced with the local stack configuration.
+
+For an Arabica instance on the same host, set `ARABICA_RECORD_INDEX_URL` to
+`http://127.0.0.1:2481` and `ARABICA_RECORD_INDEX_PASSWORD_FILE` to the absolute
+path of `reader-password`. The API uses Basic auth username `arabica`.
+An authenticated `/health` response means the HTTP service and database are
+available, **not** that acquisition has finished. See the
+[API contract](api/record-index.md) for stats and snapshots. For remote readers,
+put the API behind authenticated HTTPS; never expose the Tab admin endpoint.
+
+`tab.db` and `index.db` persist independently. Stop the stack before backing
+up the state directory. Never delete only `index.db`: Tab may already have ACKed
+records that will not be replayed. The launcher refuses to start when `tab.db`
+exists without `index.db`; restore the index backup or choose a fresh directory
+for both services. No state is automatically removed; monitor disk usage.
+
+A [Docker Compose alternative](backfill-compose.md) is also available.
+
 ### Standalone index with managed local Tab
 
 ```nix

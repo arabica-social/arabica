@@ -1,0 +1,15 @@
+**
+!go.mod
+!go.sum
+!cmd/
+!cmd/**
+!internal/
+!internal/**
+!deploy/
+!deploy/backfill-entrypoint.sh
+**/ai.json
+**/*.db
+**/*.db-shm
+**/*.db-wal
+internal/web/spa/build/**
+!internal/web/spa/build/.gitkeep

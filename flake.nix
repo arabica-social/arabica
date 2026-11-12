@@ -32,11 +32,16 @@
           default = arabica;
           tab = pkgs.callPackage ./nix/tab-package.nix { };
           arabica-index = pkgs.callPackage ./nix/record-index-package.nix { };
+          backfill = import ./nix/backfill.nix { inherit pkgs tab arabica-index; };
           container = pkgs.callPackage ./nix/container.nix { inherit arabica; };
         }
       );
       checks = forAllSystems (
         pkgs: system: {
+          backfill-smoke = import ./nix/backfill-smoke-test.nix {
+            inherit pkgs;
+            backfill = self.packages.${system}.backfill;
+          };
           tab-module = import ./nix/tab-module-test.nix { inherit pkgs; };
           record-index-module = import ./nix/record-index-module-test.nix { inherit pkgs; };
           arabica-index = self.packages.${system}.arabica-index;
@@ -59,6 +64,10 @@
           arabica = {
             type = "app";
             program = "${self.packages.${system}.arabica}/bin/arabica";
+          };
+          backfill = {
+            type = "app";
+            program = "${self.packages.${system}.backfill}/bin/arabica-backfill";
           };
           monitoring = import ./nix/monitoring.nix { inherit pkgs; };
         }

@@ -25,6 +25,21 @@ go run ./cmd/arabica
 
 Access at http://127.0.0.1:18910
 
+## Shared backfill stack
+
+Run TAB and the shared record index together (no SPA or OAuth setup):
+
+```bash
+nix run .#backfill
+```
+
+State and generated credentials persist under
+`${XDG_DATA_HOME:-$HOME/.local/share}/arabica-backfill`. The reader API is at
+`http://127.0.0.1:2481`; Ctrl+C stops both services without deleting data.
+See [Nix configuration](docs/nix-install.md#one-command-backfill-stack) or the
+[Docker Compose alternative](docs/backfill-compose.md) for setup and connecting
+Arabica instances.
+
 ## Configuration
 
 ### Command-Line Flags
