@@ -28,6 +28,55 @@ test("view feed and filter", async ({ authedPage: page, apiRequest }) => {
   await expect(page.locator("#feed-items")).toBeVisible();
 });
 
+test("bean product links stay within cards and open the full saved URL", async ({
+  authedPage: page,
+  apiRequest,
+  account,
+  waitForIndex,
+}) => {
+  const name = `Product Link Bean ${account.handle}`;
+  const hostname = "coffee.example.test";
+  const productURL = `https://${hostname}/products/test-bean?tracking=${"x".repeat(200)}#details`;
+  const response = await apiRequest.post("/api/beans", {
+    form: { name, origin: "Peru", link: productURL },
+  });
+  expect(response.ok()).toBeTruthy();
+  const { rkey } = await response.json();
+  await waitForIndex(`at://${account.did}/social.arabica.alpha.bean/${rkey}`);
+  await page.context().route(
+    (url) => url.hostname === hostname,
+    (route) => route.fulfill({ body: "Bean product page" }),
+  );
+
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto("/?type=bean");
+  const card = page.locator(".feed-card-bean").filter({ hasText: name });
+  const feedLink = card.getByRole("link", { name: hostname, exact: true });
+  await expect(feedLink).toHaveAttribute("href", productURL);
+  await expect(card.getByText(productURL, { exact: true })).toHaveCount(0);
+  expect(await card.evaluate((el) => el.scrollWidth)).toBeLessThanOrEqual(
+    await card.evaluate((el) => el.clientWidth),
+  );
+
+  const [tab] = await Promise.all([
+    page.context().waitForEvent("page"),
+    feedLink.press("Enter"),
+  ]);
+  await expect(tab).toHaveURL(productURL);
+  await expect(page).toHaveURL(/\/\?type=bean$/);
+  await tab.close();
+
+  await page.goto(`/beans/${account.did}/${rkey}`);
+  const detail = page.locator(".record-label");
+  const detailLink = detail.getByRole("link", { name: hostname, exact: true });
+  await expect(detailLink).toHaveAttribute("href", productURL);
+  await expect(detailLink).toHaveAttribute("target", "_blank");
+  await expect(detail.getByText(productURL, { exact: true })).toHaveCount(0);
+  expect(await detail.evaluate((el) => el.scrollWidth)).toBeLessThanOrEqual(
+    await detail.evaluate((el) => el.clientWidth),
+  );
+});
+
 test("feed load more pagination", async ({ authedPage: page, apiRequest }) => {
   for (let i = 0; i < 3; i++) {
     await apiRequest.post("/api/roasters", {

@@ -4,8 +4,9 @@
   import ActionBar from "#lib/components/ActionBar.svelte";
   import CommentSection from "#lib/components/records/CommentSection.svelte";
   import BacklinksSection from "#lib/components/records/BacklinksSection.svelte";
+  import BeanProductLink from "#lib/components/records/BeanProductLink.svelte";
   import Icon from "#lib/components/Icon.svelte";
-  import { safeWebsiteURL, pluralS, formatRating } from "#lib/utils/format.js";
+  import { pluralS, formatRating } from "#lib/utils/format.js";
   import { pushToast } from "#lib/stores/toasts.js";
   import type { PageData } from "./$types";
 
@@ -30,7 +31,6 @@
 
   let b = $derived(data.data?.record as BeanRecord | undefined);
   let v = $derived(data.data);
-  let safeLink = $derived(b ? safeWebsiteURL(b.link) : "");
 
   function beanTitle(bean: BeanRecord): string {
     return bean.name || bean.origin;
@@ -218,17 +218,7 @@
             <div class="journal-prose mt-1">{b.notes}</div>
           </div>
         {/if}
-        {#if safeLink}
-          <div class="mt-4 text-sm inline-flex items-center gap-1">
-            <Icon name="fileText" class="w-4 h-4 text-type-recipe" />
-            <a
-              href={safeLink}
-              target="_blank"
-              rel="noopener noreferrer"
-              class="text-secondary hover:underline">{safeLink}</a
-            >
-          </div>
-        {/if}
+        <BeanProductLink url={b.link} class="mt-4 text-sm" />
       </div>
 
       {#if v.entity_count > 0}

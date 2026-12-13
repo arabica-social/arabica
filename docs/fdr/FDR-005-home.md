@@ -52,6 +52,8 @@ brew. Visitors can browse the public feed before logging in.
   are recorded.
   Explore cards and brew detail pages retain the full pour breakdown. Tasting
   notes close the card.
+- Bean cards and bean detail pages show only the destination hostname as the
+  product link label. The link opens the full saved URL in a new tab.
 - Loading, empty, and failed-feed states are distinct.
 - Load more appends records once per AT-URI, ignoring overlapping entries
   within or between pages while retaining their existing order.

@@ -6,6 +6,7 @@
   import Avatar from "./Avatar.svelte";
   import TypeBadge from "./TypeBadge.svelte";
   import Icon from "./Icon.svelte";
+  import BeanProductLink from "./records/BeanProductLink.svelte";
   import { safeWebsiteURL } from "../utils/format";
   import { goto } from "$app/navigation";
   import { displayHandle } from "../stores/session";
@@ -254,18 +255,6 @@
             "{bean.description}"
           </div>
         {/if}
-        {#if bean.link && safeWebsiteURL(bean.link)}
-          <div class="mt-2 text-xs text-muted flex items-center gap-1">
-            <Icon name="link" class="w-3 h-3" />
-            <a
-              href={safeWebsiteURL(bean.link)}
-              target="_blank"
-              rel="noopener noreferrer"
-              class="text-secondary hover:underline"
-              >{safeWebsiteURL(bean.link)}</a
-            >
-          </div>
-        {/if}
       </div>
     {:else if roaster}
       <div class="feed-content-box-sm">
@@ -349,6 +338,10 @@
       </div>
     {/if}
   </div>
+
+  {#if bean}
+    <BeanProductLink url={bean.link} class="px-2 mb-2 text-xs" />
+  {/if}
 
   {#if item.subject_uri && item.subject_cid}
     <ActionBar
