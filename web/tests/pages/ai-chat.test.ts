@@ -17,6 +17,7 @@ import type { DraftKind } from "../../src/lib/ai/types";
 import {
   saveSession,
   loadSession,
+  MAX_SESSIONS,
   storageKey,
 } from "../../src/lib/ai/persistence";
 import { entryKey } from "../../src/lib/api/ai";
@@ -1103,8 +1104,8 @@ it("a save completing in another chat never steals selection or overwrites its d
   );
 });
 
-it("refuses a twenty-first chat without discarding the selected draft", async () => {
-  for (let i = 1; i <= 20; i++) {
+it("drops the oldest chat and keeps the previous draft when starting at the limit", async () => {
+  for (let i = 1; i <= MAX_SESSIONS; i++) {
     const engine = new DraftEngine(createSession(did, `bounded-${i}`, "bean"));
     engine.edit({ name: `Bean ${i}`, origin: "Kenya" });
     expect(saveSession(localStorage, did, engine.snapshot()).ok).toBe(true);
@@ -1115,8 +1116,17 @@ it("refuses a twenty-first chat without discarding the selected draft", async ()
   await userEvent.click(
     screen.getByRole("button", { name: "New chat", exact: true }),
   );
-  expect(screen.getByRole("alert")).toHaveTextContent("Chat storage is full");
-  expect(screen.getByLabelText(/Name/)).toHaveValue("Bean 20");
+  await waitFor(() =>
+    expect(screen.queryByLabelText(/Name/)).not.toBeInTheDocument(),
+  );
+  await userEvent.click(
+    await storedDraftButton(`Open chat: Bean ${MAX_SESSIONS}`),
+  );
+  expect(screen.getByLabelText(/Name/)).toHaveValue(`Bean ${MAX_SESSIONS}`);
+  expect(loadSession(localStorage, did, "bounded-1")).toEqual({
+    ok: true,
+    value: null,
+  });
 });
 
 it("a detached save observer cannot steal selection from a remounted workspace", async () => {

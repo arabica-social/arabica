@@ -6,7 +6,6 @@
     saveSession,
     removeSession,
     listSessions,
-    MAX_SESSIONS,
     sameSession,
     storageKey,
     withAccountLock,
@@ -387,7 +386,7 @@
                 if (!(await fresh("brew", true))) {
                   if (pasted?.images.length)
                     error =
-                      "Could not start a new chat for the pasted images. Your existing draft is unchanged; paste the images again after making room.";
+                      "Could not start a new chat for the pasted images. Your existing draft is unchanged; try pasting the images again.";
                   return;
                 }
               }
@@ -743,7 +742,7 @@
     )
       return false;
     if (!engine) persistenceError = "";
-    await stop(); // Archive, do not discard the prior conversation or save marker.
+    await stop();
     if (
       accountDid !== owner ||
       engine !== origin ||
@@ -759,9 +758,7 @@
         if (accountDid !== owner || engine !== origin) return false;
         if (!result.ok) {
           error =
-            result.error === "limit"
-              ? `Chat storage is full (up to ${MAX_SESSIONS} chats). Delete a chat to make room.`
-              : "Could not start a new chat. Your current chat has been kept.";
+            "Could not start a new chat. Your current chat has been kept.";
           return false;
         }
       } catch {

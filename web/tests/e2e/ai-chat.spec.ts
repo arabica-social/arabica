@@ -1,6 +1,8 @@
 import { test, expect } from "./fixtures";
 import type { Page } from "@playwright/test";
 import type { ChatRequest } from "../../src/lib/api/ai";
+import { createSession } from "../../src/lib/ai/draft";
+import { MAX_SESSIONS, storageKey } from "../../src/lib/ai/persistence";
 
 // Record the interaction for visual motion review alongside the contract assertions.
 test.use({ video: "on", aiAccess: true });
@@ -60,6 +62,54 @@ test("roaster chat draft is editable and only Save creates a record", async ({
   await expect(
     page.getByRole("link", { name: /example\.com/ }),
   ).toHaveAttribute("href", website);
+});
+
+test("new chat drops the oldest history entry without asking", async ({
+  authedPage: page,
+  did,
+}) => {
+  await page.route("**/api/ai/status", (route) =>
+    route.fulfill({ json: { enabled: true, allowed: true } }),
+  );
+  const sessions = Array.from({ length: MAX_SESSIONS }, (_, i) => ({
+    ...createSession(did, `chat-${i}`, "brew"),
+    composerText: `Unsent draft ${i}`,
+  }));
+  const key = storageKey(did);
+  const value = JSON.stringify({
+    version: 2,
+    accountDid: did,
+    activeId: sessions[0].id,
+    sessions,
+  });
+  await page.addInitScript(
+    ({ key, value }) => {
+      if (localStorage.getItem(key) === null) localStorage.setItem(key, value);
+    },
+    { key, value },
+  );
+  const dialogs: string[] = [];
+  page.on("dialog", async (dialog) => {
+    dialogs.push(dialog.message());
+    await dialog.dismiss();
+  });
+
+  await page.goto("/chat");
+  const composer = page.getByRole("textbox", { name: "Message", exact: true });
+  await expect(composer).toHaveValue(sessions[0].composerText);
+  await page.getByRole("button", { name: "New chat", exact: true }).click();
+  await expect(composer).toHaveValue("");
+  expect(dialogs).toEqual([]);
+
+  await page.reload();
+  await expect(composer).toHaveValue("");
+  const history = await page.evaluate(
+    (key) => JSON.parse(localStorage.getItem(key)!),
+    key,
+  );
+  expect(history.sessions).toHaveLength(MAX_SESSIONS);
+  expect(history.sessions[0].id).toBe(history.activeId);
+  expect(history.sessions.slice(1)).toEqual(sessions.slice(0, -1));
 });
 
 async function settleMotion(page: Page) {

@@ -520,46 +520,61 @@ describe("multiple local sessions", () => {
     expect(removeSession(storage, did).ok).toBe(true);
     expect(storage.getItem(storageKey(did))).toBeNull();
   });
-  it("refuses session count overflow without eviction but permits updates at the count cap", () => {
+  it("evicts the least recently opened chat on creation, not on an update", () => {
     const storage = new MemoryStorage();
     for (let i = 0; i < MAX_SESSIONS; i++)
       expect(saveSession(storage, did, make(String(i))).ok).toBe(true);
-    const raw = storage.getItem(storageKey(did));
-    expect(saveSession(storage, did, make("overflow"))).toEqual({
-      ok: false,
-      error: "limit",
-    });
-    expect(storage.getItem(storageKey(did))).toBe(raw);
+    expect(saveSession(storage, did, make("0")).ok).toBe(true);
+    const oldest = { ...make("1"), revision: 1 };
     expect(
-      saveSession(
-        storage,
-        did,
-        { ...make("0"), revision: 1 },
-        { activate: false, expected: make("0") },
-      ).ok,
+      saveSession(storage, did, oldest, {
+        activate: false,
+        expected: make("1"),
+      }).ok,
     ).toBe(true);
-    expect(ids(storage)).toHaveLength(MAX_SESSIONS);
-    expect(read(storage)?.id).toBe(String(MAX_SESSIONS - 1));
+    const history = ids(storage);
+    expect(history).toHaveLength(MAX_SESSIONS);
+    expect(history.at(-1)).toBe(oldest.id);
+    expect(saveSession(storage, did, make("new"), { expected: null }).ok).toBe(
+      true,
+    );
+    expect(ids(storage)).toEqual(["new", ...history.slice(0, -1)]);
+    expect(read(storage)?.id).toBe("new");
+    expect(read(storage, oldest.id)).toBeNull();
+    expect(saveSession(storage, did, oldest, { expected: oldest })).toEqual({
+      ok: false,
+      error: "conflict",
+    });
   });
-  it("refuses aggregate byte overflow and quota errors atomically", () => {
+  it("evicts enough older history to fit a new chat within the account byte cap", () => {
     const storage = new MemoryStorage();
     const large = (id: string) => {
       const value = make(id);
       value.messages = [{ role: "assistant", content: "☕".repeat(70_000) }];
       return value;
     };
+    expect(saveSession(storage, did, make("small")).ok).toBe(true);
     for (let i = 0; i < 9; i++)
       expect(saveSession(storage, did, large(String(i))).ok).toBe(true);
+    const original = read(storage, "small");
     const raw = storage.getItem(storageKey(did));
-    expect(saveSession(storage, did, large("overflow"))).toEqual({
-      ok: false,
-      error: "limit",
-    });
+    expect(
+      saveSession(storage, did, large("small"), { expected: original }),
+    ).toEqual({ ok: false, error: "limit" });
     expect(storage.getItem(storageKey(did))).toBe(raw);
+    const history = ids(storage);
+    expect(saveSession(storage, did, large("new")).ok).toBe(true);
+    expect(ids(storage)).toEqual(["new", ...history.slice(0, -2)]);
+  });
+  it("keeps all prior chats if the write with pruned history fails", () => {
+    const storage = new MemoryStorage();
+    for (let i = 0; i < MAX_SESSIONS; i++)
+      expect(saveSession(storage, did, make(String(i))).ok).toBe(true);
+    const raw = storage.getItem(storageKey(did));
     storage.setItem = () => {
       throw new Error("quota");
     };
-    expect(saveSession(storage, did, make("small"))).toEqual({
+    expect(saveSession(storage, did, make("new"))).toEqual({
       ok: false,
       error: "unavailable",
     });

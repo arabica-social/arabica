@@ -343,9 +343,9 @@ the complete expected stored session, not just its field revision. Stale writes
 cannot replace newer work or terminal sessions. External storage changes invalidate
 pending AI work before the latest stored state is shown.
 Draft storage is schema-versioned and capped at 256 KiB/chat and 2 MiB/account,
-with up to 20 separately switchable chats; quota/corruption/limit failures must
-be visible without deleting a live unsaved draft. No cross-device synchronization
-is provided. A newer manual recipe selection supersedes all older preparation
+with up to 20 separately switchable chats. New chats can prune older history;
+a failed write retains existing storage. No cross-device synchronization is
+provided. A newer manual recipe selection supersedes all older preparation
 proposals; stale recipe choices require a current-revision confirmation.
 
 ## Request bounds
@@ -471,9 +471,11 @@ Chat history is not a new HTTP API. The browser keeps up to 20 conversations per
 account DID, with a 256 KiB per-chat cap and 2 MiB account cap, in a versioned
 localStorage envelope. Schema 2 adds a selected-session ID and bounded collection;
 schema 1 single-chat records load compatibly, with no mutation during reads.
-New chat preserves the previous draft; explicit deletion removes only the selected
-local conversation, not PDS records. The desktop sidebar/mobile Chats control
-switches conversations, retaining manual edits and unsent input. An older Save
-completing after a switch or route remount can update only its originating chat,
-never select it or overwrite another draft. Corrupt/quota failures retain existing
-storage, and storage-full creation requires explicitly deleting a chat first.
+When creating a chat would exceed the count or account-size cap, the browser
+removes the least recently opened chats until the new one fits, without asking.
+The new chat and pruned history are committed in one envelope write. Pruning does
+not delete PDS records or clear save markers, and edits to existing chats never
+trigger pruning. Switching conversations retains manual edits and unsent input.
+An older Save completing after a switch or route remount can update only its
+originating chat if it still exists, never select or restore it. Corruption and
+browser quota failures retain existing storage.

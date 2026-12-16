@@ -243,10 +243,25 @@ function readEnvelope(
 function writeEnvelope(
   storage: StorageLike,
   envelope: Envelope,
+  newSessionId?: string,
 ): StorageResult {
-  const serialized = JSON.stringify(envelope);
-  if (bytes(serialized) > MAX_ACCOUNT_STORAGE_BYTES)
-    return { ok: false, error: "limit" };
+  let serialized = JSON.stringify(envelope);
+  let size = bytes(serialized);
+  const { sessions, activeId } = envelope;
+  const originalCount = sessions.length;
+  const fits = () =>
+    sessions.length <= MAX_SESSIONS && size <= MAX_ACCOUNT_STORAGE_BYTES;
+  if (newSessionId !== undefined) {
+    for (let i = sessions.length - 1; i >= 0 && !fits(); i--) {
+      const candidate = sessions[i];
+      if (candidate.id === activeId || candidate.id === newSessionId) continue;
+      // At least the new session remains, so removing a session also removes a comma.
+      size -= bytes(JSON.stringify(candidate)) + 1;
+      sessions.splice(i, 1);
+    }
+  }
+  if (!fits()) return { ok: false, error: "limit" };
+  if (sessions.length !== originalCount) serialized = JSON.stringify(envelope);
   try {
     storage.setItem(storageKey(envelope.accountDid), serialized);
     return { ok: true, value: undefined };
@@ -306,8 +321,6 @@ export function saveSession(
         (canonical.status !== "active" && !sameSession(canonical, session))))
   )
     return { ok: false, error: "conflict" };
-  if (index < 0 && envelope.sessions.length >= MAX_SESSIONS)
-    return { ok: false, error: "limit" };
   if (options.activate !== false) {
     envelope.sessions = [
       session,
@@ -319,7 +332,7 @@ export function saveSession(
     else envelope.sessions[index] = session;
     envelope.activeId ??= session.id;
   }
-  return writeEnvelope(storage, envelope);
+  return writeEnvelope(storage, envelope, index < 0 ? session.id : undefined);
 }
 export function loadSession(
   storage: StorageLike,

@@ -194,17 +194,20 @@ manual forms or a general-purpose assistant. Only the Save button writes records
 - Chat has no persistent history sidebar or mobile Chats panel. For now, existing
   stored drafts can be accessed through Chat options → Previous drafts; the
   long-term history/resume interaction remains deferred. Conversations remain
-  separate, never inline with each other. New chat preserves the old
-  conversation, draft and unresolved-save markers; Delete explicitly removes one
-  local chat, never its saved coffee records. Switching stops the old AI request.
+  separate, never inline with each other. Starting a new chat keeps previous
+  chats subject to the history limits. Neither automatic pruning nor manual
+  deletion removes saved coffee records. Pruning leaves save markers intact.
+  Switching stops the old AI request.
   Drafts, the selected chat and unsent composer text survive reload, scoped to the
   account DID. Tabs serialize storage updates and reject stale snapshots, including
   same-revision changes to messages or unsent input. When another tab changes or
   deletes the current chat, invalidate pending AI work and show the latest stored
   state with a notice rather than overwrite it. Existing single-chat storage loads
   without losing its contents.
-  Keep up to 20 chats, 256 KiB per chat and 2 MiB per account; refuse overflow
-  rather than silently evicting history. No server archive or cross-device sync.
+  Keep up to 20 chats, 256 KiB per chat and 2 MiB per account. When starting a
+  new chat would exceed the history limits, automatically remove the least
+  recently opened chats until it fits, without confirmation. No server archive
+  or cross-device sync.
   Live-only chats require a destructive confirmation before starting over.
 - Chat uses the viewport below the site header, with one scrollable lane for the
   conversation and editable draft and a composer anchored above mobile navigation.
@@ -219,8 +222,9 @@ manual forms or a general-purpose assistant. Only the Save button writes records
   center the composer with Add details manually available, without decorative
   welcome copy. Draft arrival uses a short fade/settle animation; reduced motion
   disables both this animation and spinner movement.
-- Bounded storage/turn limits surface errors instead of silently deleting an
-  unsaved draft. Account changes clear old in-memory library and pending work.
+- Editing an existing chat never prunes history. If the edit exceeds storage
+  or turn limits, keep the live draft and show an error. Account changes clear
+  old in-memory library and pending work.
 - Each account has a daily character allowance for assistant requests: 50,000
   characters per UTC day by default, configurable with `ARABICA_AI_DAILY_CHARS`
   and disabled with `0`. Admins and explicitly listed DIDs
