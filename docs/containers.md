@@ -108,7 +108,7 @@ cookies only for loopback HTTP; use secure cookies for public HTTPS deployments.
 
 ## Production with rootless Podman
 
-Use `podman-compose` 1.6+ as a dedicated unprivileged user from the repo root.
+Run `podman-compose` as a dedicated unprivileged user from the repo root.
 The production overlay reuses the website Dockerfile and base service. It reads
 Jetstream directly; do not start TAB or use the sync-dev overlay. Keep PDS
 files and the host container socket inaccessible to this user.
@@ -144,13 +144,16 @@ podman secret inspect arabica-jetstream-key >/dev/null
 
 ### Start and verify
 
-Use the same project name and both files for every production command. The
-public origin defaults to `https://arabica.social`; export `ARABICA_PUBLIC_URL`
-to override it. Run only one instance against the production volume.
+Run this from the repository root. Debian's `podman-compose` 1.3.0 changes
+into the first file's directory before opening it, and can leave a self-referencing
+URL default unexpanded. Use absolute paths and set the public origin in the
+shell. Run only one instance against the production volume.
 
 ```sh
 production() {
-  podman-compose -p arabica-production -f deploy/compose.yaml -f deploy/compose.production.yaml "$@"
+  ARABICA_PUBLIC_URL="${ARABICA_PUBLIC_URL:-https://arabica.social}" \
+    podman-compose -p arabica-production \
+      -f "$PWD/deploy/compose.yaml" -f "$PWD/deploy/compose.production.yaml" "$@"
 }
 production up -d --build
 production logs -f arabica
