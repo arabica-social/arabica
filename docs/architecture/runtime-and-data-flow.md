@@ -115,13 +115,20 @@ connection still speaks Jetstream v1 (`/subscribe`), whose runtime
 When `ARABICA_JETSTREAM_API_KEY` (or `..._API_KEY_FILE`) is configured, startup
 first sweeps the sealed archive from the last archived sequence position — a
 full sweep on a fresh index — using the authenticated `planSnapshot`/segment
-downloads, then starts the live tail. Sequence positions are meaningful only on
+downloads. The sweep requests only commits in the app's collections. Unlike
+live subscriptions, it doesn't need network-wide account, identity or sync
+markers to maintain connection health. Sequence positions are meaningful only on
 the primary host's namespace, so the archived position advances only during
 sweeps, never from the failover-capable live tail. Replayed history folds
 idempotently and never creates notifications, matching PDS backfill; the
-active, unsealed segment is covered by the live tail's time-cursor resume. An
-archive failure such as a rejected key logs and falls back to the public live
-tail, which is never sent the key.
+active, unsealed segment is covered by the live tail's time-cursor resume.
+
+Each successful batch saves its sequence and maximum witnessed time together.
+Only a completed sweep advances the live cursor and starts the public live
+tail, which is never sent the key. A failed download, projection or checkpoint
+write stops the sweep. The consumer retries from the last saved sequence with
+exponential backoff (one second to one minute, longer if the server specifies
+a later rate-limit reset). A rejected key blocks the live tail until corrected.
 
 Ordering is guarded by a durable per-URI `jetstream_record_state` row
 (latest applied revision, witnessed time, and a local-write fence), written in

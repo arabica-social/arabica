@@ -11,6 +11,7 @@ import (
 	"time"
 
 	js "github.com/bluesky-social/jetstream"
+	"github.com/jcalabro/atmos/xrpc"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
@@ -266,7 +267,7 @@ func toPipelineEvent(evt *js.Event) (JetstreamEvent, error) {
 // backoff.
 func (c *Consumer) supervise(ctx context.Context) {
 	if c.config.APIKey != "" {
-		c.replayArchive(ctx)
+		c.retryArchive(ctx)
 	}
 	backoff := time.Second
 	const maxBackoff = 30 * time.Second
@@ -285,28 +286,46 @@ func (c *Consumer) supervise(ctx context.Context) {
 	}
 }
 
-// replayArchive sweeps the sealed archive once at startup, resuming from the
-// last archived position (a full sweep when none is stored yet). The sweep is
-// seq-addressed on the primary host's namespace, so the archived position is
-// advanced here and never from the live tail, whose sequence numbers may come
-// from a failover host. Replayed events fold idempotently and never create
-// notifications. The active, unsealed segment is deliberately not covered:
-// the live tail that follows replays it from the persisted time cursor. A
-// fatal archive failure, such as a rejected API key, logs and falls back to
-// that live tail.
-func (c *Consumer) replayArchive(ctx context.Context) {
-	from := c.seqCursor.Load()
+func (c *Consumer) retryArchive(ctx context.Context) {
+	backoff := time.Second
+	for ctx.Err() == nil {
+		err := c.replayArchive(ctx)
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		metrics.FirehoseErrorsTotal.Inc()
+		delay := backoff
+		var xe *xrpc.Error
+		if errors.As(err, &xe) && xe.IsRateLimited() && xe.RateLimit != nil {
+			delay = max(delay, time.Until(xe.RateLimit.Reset))
+		}
+		log.Error().Err(err).Int64("from_seq", c.seqCursor.Load()).Dur("retry_ms", delay).Msg("firehose: archive replay failed; retrying before live tail")
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		backoff = min(backoff*2, time.Minute)
+	}
+}
+
+func (c *Consumer) replayArchive(ctx context.Context) error {
 	liveFloor := c.cursor.Load()
+	witnessed, err := c.index.archiveWitnessed(ctx)
+	if err != nil {
+		return fmt.Errorf("read archive checkpoint: %w", err)
+	}
+	from := c.seqCursor.Load()
 	client, err := js.Subscribe(c.hosts[0], []js.Option{
 		js.WithCollections(c.config.WantedCollections),
 		js.WithAPIKey(c.config.APIKey),
 		js.WithAfterSeq(uint64(from)),
 		js.WithSnapshotOnly(),
+		js.WithKinds([]js.Kind{js.KindCommit}),
 		js.WithLogger(c.clientLogger),
 	}...)
 	if err != nil {
-		log.Error().Err(err).Msg("firehose: archive replay rejected its options; continuing with live tail")
-		return
+		return err
 	}
 	defer client.Close()
 
@@ -318,13 +337,8 @@ func (c *Consumer) replayArchive(ctx context.Context) {
 	events := 0
 	for batch, err := range client.Events(ctx) {
 		if err != nil {
-			metrics.FirehoseErrorsTotal.Inc()
-			if errors.Is(err, js.ErrFatal) {
-				log.Error().Err(err).Msg("firehose: archive replay failed; continuing with live tail")
-				return
-			}
-			log.Warn().Err(err).Msg("firehose: archive replay error")
-			continue
+			// Continuing after a download error skips that entry in the SDK.
+			return err
 		}
 		lastSeq, lastWitnessed := int64(0), int64(0)
 		for i := range batch.Events() {
@@ -340,32 +354,36 @@ func (c *Consumer) replayArchive(ctx context.Context) {
 				continue
 			}
 			if err := c.handleEvent(ctx, ev); err != nil {
-				metrics.FirehoseErrorsTotal.Inc()
-				log.Error().Err(err).Msg("firehose: archive projection failed; retaining previous checkpoint")
-				return
+				return fmt.Errorf("project archive event %d: %w", ev.Seq, err)
 			}
 		}
 		if lastSeq > c.seqCursor.Load() {
-			if err := c.index.SetSeqCursor(ctx, lastSeq); err != nil {
-				log.Error().Err(err).Msg("firehose: failed to persist archive position")
-				return
+			if lastWitnessed >= timeCursorFloor {
+				witnessed = max(witnessed, lastWitnessed)
+			}
+			if err := c.index.setArchiveCheckpoint(ctx, lastSeq, witnessed); err != nil {
+				return fmt.Errorf("persist archive checkpoint: %w", err)
 			}
 			c.seqCursor.Store(lastSeq)
 		}
-		if lastWitnessed >= timeCursorFloor && lastWitnessed > c.cursor.Load() {
-			c.persistCursor(ctx, lastWitnessed)
-		}
 	}
-
-	if ctx.Err() != nil {
-		log.Warn().Int("events", events).Msg("firehose: archive replay interrupted by shutdown")
-		return
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// An interrupted sweep can resume with another commit at the same timestamp.
+	// Only a complete sweep may advance the live cursor used to skip old events.
+	if witnessed > liveFloor {
+		if err := c.index.SetCursor(ctx, witnessed); err != nil {
+			return fmt.Errorf("persist live handoff cursor: %w", err)
+		}
+		c.cursor.Store(witnessed)
 	}
 	log.Info().
 		Int("events", events).
 		Int64("last_seq", c.seqCursor.Load()).
 		Dur("elapsed", time.Since(started).Round(time.Millisecond)).
 		Msg("firehose: archive replay complete")
+	return nil
 }
 
 // stream runs one client's Events iteration to completion, returning only on

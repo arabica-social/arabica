@@ -357,6 +357,17 @@ func (idx *FeedIndex) SetSeqCursor(ctx context.Context, seq int64) error {
 	return err
 }
 
+func (idx *FeedIndex) archiveWitnessed(ctx context.Context) (int64, error) {
+	var witnessed int64
+	err := idx.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT value FROM meta WHERE key = 'archive_witnessed_us'), 0)`).Scan(&witnessed)
+	return witnessed, err
+}
+
+func (idx *FeedIndex) setArchiveCheckpoint(ctx context.Context, seq, witnessed int64) error {
+	_, err := idx.db.ExecContext(ctx, `INSERT OR REPLACE INTO meta (key, value) VALUES ('seq_cursor', ?), ('archive_witnessed_us', ?)`, seq, witnessed)
+	return err
+}
+
 // UpsertRecord adds or updates a record in the index.
 // The context is used for OTel tracing; pass context.Background() for background operations.
 func (idx *FeedIndex) UpsertRecord(ctx context.Context, did, collection, rkey, cid string, record json.RawMessage, eventTime int64) error {

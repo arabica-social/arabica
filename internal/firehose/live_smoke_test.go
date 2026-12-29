@@ -18,8 +18,7 @@ import (
 // Set ARABICA_LIVE_SMOKE=1 to run at all. Set ARABICA_JETSTREAM_API_KEY to a
 // real archive key to also sweep the sealed archive at startup, and
 // ARABICA_JETSTREAM_ARCHIVE_EXPECT=1 to require that the sweep recorded an
-// archive position; a bogus key instead proves the archive failure falls back
-// to a working live tail.
+// archive position. A rejected key prevents the live tail from starting.
 func TestLiveConsumerSmoke(t *testing.T) {
 	if os.Getenv("ARABICA_LIVE_SMOKE") == "" {
 		t.Skip("set ARABICA_LIVE_SMOKE=1 to dial production Jetstream")
@@ -54,7 +53,7 @@ func TestLiveConsumerSmoke(t *testing.T) {
 	if seq > 0 {
 		t.Logf("archive position recorded: seq %d", seq)
 	} else {
-		t.Log("no archive position recorded (expected for a rejected key)")
+		t.Log("no archive position recorded")
 	}
 
 	c.Stop()

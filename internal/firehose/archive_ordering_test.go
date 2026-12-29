@@ -16,6 +16,7 @@ import (
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/jetstream/segment"
 	"github.com/jcalabro/atmos/cbor"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,7 +32,7 @@ func archiveCommit(rkey, operation string, rev uint64, timestamp int64, name str
 	return event
 }
 
-func archiveFixture(t *testing.T, events ...JetstreamEvent) (string, *atomic.Int64) {
+func archiveSegment(t *testing.T, firstSeq uint64, events ...JetstreamEvent) []byte {
 	t.Helper()
 	const filename = "seg_0000000000.jss"
 	path := filepath.Join(t.TempDir(), filename)
@@ -52,13 +53,20 @@ func archiveFixture(t *testing.T, events ...JetstreamEvent) (string, *atomic.Int
 			payload, err = cbor.Marshal(value)
 			require.NoError(t, err)
 		}
-		_, err = writer.Append(segment.Event{Seq: uint64(i + 1), WitnessedAt: event.TimeUS, Kind: kind, DID: event.DID, Collection: event.Commit.Collection, Rkey: event.Commit.RKey, Rev: event.Commit.Rev, Payload: payload})
+		_, err = writer.Append(segment.Event{Seq: firstSeq + uint64(i), WitnessedAt: event.TimeUS, Kind: kind, DID: event.DID, Collection: event.Commit.Collection, Rkey: event.Commit.RKey, Rev: event.Commit.Rev, Payload: payload})
 		require.NoError(t, err)
 	}
 	_, err = writer.Seal()
 	require.NoError(t, err)
 	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
+	return raw
+}
+
+func archiveFixture(t *testing.T, events ...JetstreamEvent) (string, *atomic.Int64) {
+	t.Helper()
+	const filename = "seg_0000000000.jss"
+	raw := archiveSegment(t, 1, events...)
 	downloads := new(atomic.Int64)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test-key" {
@@ -87,8 +95,7 @@ func replayFixture(t *testing.T, idx *FeedIndex, endpoint string) *Consumer {
 	t.Cleanup(consumer.Stop)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	consumer.replayArchive(ctx)
-	require.NoError(t, ctx.Err())
+	require.NoError(t, consumer.replayArchive(ctx))
 	return consumer
 }
 
@@ -185,8 +192,7 @@ func TestArchiveWirePoisonRecordDoesNotStopReplay(t *testing.T) {
 	t.Cleanup(consumer.Stop)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	consumer.replayArchive(ctx)
-	require.NoError(t, ctx.Err())
+	require.NoError(t, consumer.replayArchive(ctx))
 	require.Positive(t, downloads.Load())
 	require.Equal(t, int64(2), consumer.seqCursor.Load())
 	require.Equal(t, 0, archiveCount(t, idx, "likes"))
@@ -288,7 +294,10 @@ func TestArchiveProjectionFailureRetainsCheckpointForRetry(t *testing.T) {
 	endpoint, _ := archiveFixture(t, archiveCommit("fresh", "create", 1, archiveTime, "fresh"))
 	_, err := idx.db.Exec(`CREATE TRIGGER reject_archive BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT,'test projection failure'); END`)
 	require.NoError(t, err)
-	failed := replayFixture(t, idx, endpoint)
+	failed, err := NewConsumer(&Config{Endpoints: []string{endpoint}, APIKey: "test-key", WantedCollections: []string{archiveCollection}}, idx)
+	require.NoError(t, err)
+	defer failed.Stop()
+	require.ErrorContains(t, failed.replayArchive(t.Context()), "test projection failure")
 	require.Zero(t, failed.seqCursor.Load())
 	require.Zero(t, failed.cursor.Load())
 	saved, err := idx.GetSeqCursor(context.Background())
@@ -299,4 +308,98 @@ func TestArchiveProjectionFailureRetainsCheckpointForRetry(t *testing.T) {
 	retried := replayFixture(t, idx, endpoint)
 	require.Equal(t, int64(1), retried.seqCursor.Load())
 	requireArchiveName(t, idx, "fresh", "fresh")
+}
+
+func TestArchiveCompletesHandoffAfterRestartWithoutMoreEvents(t *testing.T) {
+	idx := newTestIndex(t)
+	ctx := t.Context()
+	require.NoError(t, idx.setArchiveCheckpoint(ctx, 1, archiveTime))
+	cursor, err := idx.GetCursor(ctx)
+	require.NoError(t, err)
+	require.Zero(t, cursor)
+	endpoint, _ := archiveFixture(t, archiveCommit("prior", "create", 1, archiveTime, "prior"))
+	replayFixture(t, idx, endpoint)
+	cursor, err = idx.GetCursor(ctx)
+	require.NoError(t, err)
+	require.Equal(t, archiveTime, cursor)
+}
+
+func TestArchiveResumesAtEqualTimestampAfterRestart(t *testing.T) {
+	idx := newTestIndex(t)
+	ctx := t.Context()
+	require.NoError(t, idx.setArchiveCheckpoint(ctx, 1, archiveTime))
+	endpoint, _ := archiveFixture(t, archiveCommit("prior", "create", 1, archiveTime, "prior"), archiveCommit("next", "create", 2, archiveTime, "next"))
+	replayFixture(t, idx, endpoint)
+	requireArchiveName(t, idx, "next", "next")
+	cursor, err := idx.GetCursor(ctx)
+	require.NoError(t, err)
+	require.Equal(t, archiveTime, cursor)
+}
+
+func TestArchiveRetriesMissingSegmentBeforeLive(t *testing.T) {
+	idx := newTestIndex(t)
+	first := archiveSegment(t, 1, archiveCommit("first", "create", 1, archiveTime, "first"))
+	later := archiveSegment(t, 2, archiveCommit("later", "create", 2, archiveTime+1, "later"))
+	var plans, throttles atomic.Int32
+	live := make(chan int64, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/xrpc/network.bsky.jetstream.planSnapshot":
+			plans.Add(1)
+			var req struct {
+				Kinds, Collections []string
+				AfterSeq           int64
+			}
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			assert.Equal(t, []string{"commit"}, req.Kinds)
+			assert.Equal(t, []string{archiveCollection}, req.Collections)
+			assert.Zero(t, req.AfterSeq)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"plannedThroughSeq":2,"sealedTipSeq":2,"segments":[
+                {"name":"first.jss","index":0,"checksum":"aaaaaaaaaaaaaaaa","minSeq":1,"maxSeq":1,"mode":"segment"},
+                {"name":"later.jss","index":1,"checksum":"bbbbbbbbbbbbbbbb","minSeq":2,"maxSeq":2,"mode":"segment"}],
+                "stats":{"segmentsExamined":2,"segmentsMatched":2,"blocksMatched":2,"entries":2}}`)
+		case "/xrpc/network.bsky.jetstream.getSegment":
+			name := r.URL.Query().Get("name")
+			if name == "first.jss" && plans.Load() == 1 {
+				throttles.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				fmt.Fprint(w, `{"error":"RateLimitExceeded","message":"byte limit exceeded"}`)
+				return
+			}
+			data := later
+			if name == "first.jss" {
+				data = first
+			}
+			http.ServeContent(w, r, name, time.Unix(1730000000, 0), bytes.NewReader(data))
+		case "/xrpc/network.bsky.jetstream.subscribeEvents":
+			seq, err := idx.GetSeqCursor(t.Context())
+			if err != nil {
+				t.Error(err)
+			}
+			select {
+			case live <- seq:
+			default:
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c, err := NewConsumer(&Config{Endpoints: []string{srv.URL}, APIKey: "test-key", WantedCollections: []string{archiveCollection}}, idx)
+	require.NoError(t, err)
+	defer c.Stop()
+	c.Start(t.Context())
+	select {
+	case seq := <-live:
+		require.Equal(t, int64(2), seq)
+	case <-time.After(10 * time.Second):
+		t.Fatal("no live connection after retry")
+	}
+	require.Positive(t, throttles.Load())
+	require.Equal(t, int32(2), plans.Load())
+	requireArchiveName(t, idx, "first", "first")
+	requireArchiveName(t, idx, "later", "later")
 }

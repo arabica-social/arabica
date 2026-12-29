@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -64,10 +65,10 @@ func TestSeqCursorRoundTrip(t *testing.T) {
 	assert.Equal(t, int64(27015443918), c.seqCursor.Load())
 }
 
-func TestReplayArchiveDegradesOnAuthFailure(t *testing.T) {
-	var attempts int
+func TestReplayArchiveReturnsAuthFailure(t *testing.T) {
+	var attempts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts++
+		attempts.Add(1)
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	defer srv.Close()
@@ -81,15 +82,11 @@ func TestReplayArchiveDegradesOnAuthFailure(t *testing.T) {
 	require.NoError(t, err)
 	defer c.Stop()
 
-	done := make(chan struct{})
-	go func() { defer close(done); c.replayArchive(context.Background()) }()
-	select {
-	case <-done:
-	case <-time.After(30 * time.Second):
-		t.Fatal("replayArchive did not return on auth failure")
-	}
-
-	assert.NotZero(t, attempts, "the archive endpoint was contacted")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	require.Error(t, c.replayArchive(ctx))
+	require.NoError(t, ctx.Err())
+	assert.NotZero(t, attempts.Load(), "the archive endpoint was contacted")
 	assert.Zero(t, c.seqCursor.Load(), "no archive position is recorded on failure")
 	assert.False(t, c.replaying.Load(), "replay flag cleared after failure")
 }

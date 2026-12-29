@@ -168,9 +168,11 @@ Before routing traffic to `127.0.0.1:18910`:
 1. Check for `moderation: config loaded`, `Jetstream archive replay enabled`
    and `firehose: replaying sealed archive` with `from_seq` zero on first boot.
 2. Require `firehose: archive replay complete` with plausible `events` and
-   `last_seq`. A rejected key can fall back to live streaming. If that advances
-   the live cursor, `production down`, fix the key and retry with a **new**
-   volume name in the creation commands and override. Keep the old volume.
+   `last_seq`. Failed sweeps retry from the last checkpoint before streaming
+   live. For a rejected key, replace the secret and recreate the container.
+   If an older build skipped failed downloads or started live streaming after
+   a failed first replay, keep the old volume and repeat the initial replay
+   with a **new** volume name in the creation commands and override.
 3. Check `curl -fsS http://127.0.0.1:18910/healthz` for `firehose.connected`,
    `feed_index.healthy` and `feed_index.ready`. HTTP 200 alone is insufficient.
    Verify historical records and review formerly hidden content: replay does
