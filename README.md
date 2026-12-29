@@ -164,6 +164,9 @@ just format               # prettier + gofmt
 
 ### Containers
 
+For rootless Podman, admin roles and Jetstream archive replay, see the
+[production Compose guide](docs/containers.md#production-with-rootless-podman).
+
 Build and run without Nix using Docker:
 
 ```sh

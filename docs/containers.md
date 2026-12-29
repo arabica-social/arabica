@@ -3,8 +3,7 @@
 Arabica can be built and run on Linux without Nix. `deploy/Dockerfile` builds the
 SvelteKit SPA and Go executable in separate stages; the runtime contains neither
 Node.js nor the Go toolchain. Docker/BuildKit is the tested portable build path.
-The commands also accept Podman through the `engine` argument, but Podman has not
-been verified here.
+For rootless Podman, see [production with Podman](#production-with-rootless-podman).
 
 ## Build and test without Nix
 
@@ -106,6 +105,78 @@ Public URL configuration derives the OAuth client metadata URL and callback for
 that origin unless explicit OAuth settings override them. The OAuth server must
 be able to fetch the metadata over public HTTPS. Local Compose uses insecure
 cookies only for loopback HTTP; use secure cookies for public HTTPS deployments.
+
+## Production with rootless Podman
+
+Use `podman-compose` 1.6+ as a dedicated unprivileged user from the repo root.
+The production overlay reuses the website Dockerfile and base service. It reads
+Jetstream directly; do not start TAB or use the sync-dev overlay. Keep PDS
+files and the host container socket inaccessible to this user.
+
+### First install only
+
+Start with an empty volume for archive replay. Stop if it already exists.
+`podman unshare` maps the container UID to the right subordinate host UID.
+
+```sh
+podman volume create arabica-production &&
+  podman unshare chown 10001:10001 "$(podman volume inspect arabica-production --format '{{.Mountpoint}}')"
+install -d -m 700 ~/.config/arabica
+if [ ! -e ~/.config/arabica/roles.json ]; then
+  install -m 600 deploy/roles.example.json ~/.config/arabica/roles.json
+fi
+```
+
+Replace the example DID in `~/.config/arabica/roles.json` with your verified
+account DID. Keep the parent directory private and make the file readable by
+container UID 10001. Supply your [Jetstream replay key](https://bsky.network/docs/jetstream-replay/)
+before first startup, using Bash with tracing off:
+
+```bash
+chmod 444 ~/.config/arabica/roles.json
+read -rsp 'Jetstream replay key: ' key; echo
+if [[ -n $key ]]; then
+  printf '%s' "$key" | podman secret create arabica-jetstream-key -
+fi
+unset key
+podman secret inspect arabica-jetstream-key >/dev/null
+```
+
+### Start and verify
+
+Use the same project name and both files for every production command. The
+public origin defaults to `https://arabica.social`; export `ARABICA_PUBLIC_URL`
+to override it. Run only one instance against the production volume.
+
+```sh
+production() {
+  podman-compose -p arabica-production -f deploy/compose.yaml -f deploy/compose.production.yaml "$@"
+}
+production up -d --build
+production logs -f arabica
+```
+
+For a prebuilt [Nix image](#build-the-nix-image), load the archive, tag it as
+`localhost/arabica:production` and use `production up -d --no-build` instead.
+Arrange startup after reboot with your host's user services.
+
+Before routing traffic to `127.0.0.1:18910`:
+
+1. Check for `moderation: config loaded`, `Jetstream archive replay enabled`
+   and `firehose: replaying sealed archive` with `from_seq` zero on first boot.
+2. Require `firehose: archive replay complete` with plausible `events` and
+   `last_seq`. A rejected key can fall back to live streaming. If that advances
+   the live cursor, `production down`, fix the key and retry with a **new**
+   volume name in the creation commands and override. Keep the old volume.
+3. Check `curl -fsS http://127.0.0.1:18910/healthz` for `firehose.connected`,
+   `feed_index.healthy` and `feed_index.ready`. HTTP 200 alone is insufficient.
+   Verify historical records and review formerly hidden content: replay does
+   not restore moderation decisions, OAuth sessions or AI grants.
+
+After HTTPS cutover, confirm OAuth login and `/_mod`. For upgrades, back up
+the stopped volume off-host and retain the previous image. Repeat the start
+command with `--force-recreate`, not the first-install steps. Keep any old
+production host offline when it recovers.
 
 ## Runtime contract
 

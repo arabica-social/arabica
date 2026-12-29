@@ -1,0 +1,23 @@
+{
+  "roles": {
+    "admin": {
+      "permissions": [
+        "hide_record",
+        "unhide_record",
+        "blacklist_user",
+        "unblacklist_user",
+        "view_reports",
+        "dismiss_report",
+        "view_audit_log",
+        "reset_autohide",
+        "manage_labels"
+      ]
+    }
+  },
+  "users": [
+    {
+      "did": "did:plc:REPLACE_WITH_YOUR_DID",
+      "role": "admin"
+    }
+  ]
+}
